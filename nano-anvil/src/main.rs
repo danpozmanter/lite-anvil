@@ -32,9 +32,10 @@ fn run(args: &[String]) -> anyhow::Result<()> {
         &runtime.data_dir_str(),
     );
     config.verbose = verbose;
+    config.read_only = args.iter().any(|a| a == "--read-only");
 
     let subsystems = EditorSubsystems::nano();
-    anvil_core::editor::main_loop::run(
+    let result = anvil_core::editor::main_loop::run(
         config,
         args,
         &runtime.data_dir_str(),
@@ -44,5 +45,5 @@ fn run(args: &[String]) -> anyhow::Result<()> {
 
     anvil_core::window::shutdown();
 
-    Ok(())
+    result
 }

@@ -350,6 +350,22 @@ pub(crate) fn syntax_line_limit_bytes() -> usize {
     LARGE_FILE.with(|cfg| (cfg.borrow().long_line_limit_kb as usize).saturating_mul(1024))
 }
 
+/// Message shown when an edit or a write is refused in read-only mode.
+pub(crate) const READ_ONLY_MODE_MESSAGE: &str = "Read-only mode: editing and saving are disabled";
+
+/// Why `doc` refuses edits, or `None` when it accepts them. `read_only_mode`
+/// is the session-wide `--read-only` flag; otherwise only the large-file
+/// policy can lock a document.
+pub(crate) fn edit_block_reason(doc: &OpenDoc, read_only_mode: bool) -> Option<&'static str> {
+    if read_only_mode {
+        Some(READ_ONLY_MODE_MESSAGE)
+    } else if doc_policy(doc).read_only {
+        Some("Large file is read-only by configuration")
+    } else {
+        None
+    }
+}
+
 /// The performance policy for an open document.
 pub(crate) fn doc_policy(doc: &OpenDoc) -> PerformancePolicy {
     PerformancePolicy::for_bytes(doc_bytes(doc))
@@ -487,6 +503,96 @@ pub(crate) struct SessionData {
     pub active_project: String,
     #[serde(default)]
     pub unsaved_content: Vec<String>,
+}
+
+/// Session entry naming a document that has no file.
+const UNTITLED_SESSION_ENTRY: &str = "__untitled__";
+
+impl SessionData {
+    /// Snapshot of `docs` for persistence. An untitled document, and a file
+    /// whose edits are not on disk, carry their text so a later launch
+    /// restores the edits; an empty entry means the file is restored as saved.
+    pub(crate) fn capture(docs: &[OpenDoc], active: usize, active_project: &str) -> SessionData {
+        let mut files = Vec::with_capacity(docs.len());
+        let mut unsaved_content = Vec::with_capacity(docs.len());
+        for doc in docs {
+            let untitled = doc.path.is_empty();
+            files.push(if untitled {
+                UNTITLED_SESSION_ENTRY.to_string()
+            } else {
+                doc.path.clone()
+            });
+            let content = if untitled || doc_is_modified(doc) {
+                doc.view
+                    .buffer_id
+                    .and_then(|id| buffer::with_buffer(id, |b| Ok(b.lines.join(""))).ok())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            unsaved_content.push(content);
+        }
+        SessionData {
+            files,
+            active,
+            active_project: active_project.to_string(),
+            unsaved_content,
+        }
+    }
+}
+
+/// Reopen a saved session's documents into `docs`, reapplying the unsaved
+/// text each one carries. Returns the paths of the files opened.
+pub(crate) fn restore_session_docs(
+    session: &SessionData,
+    docs: &mut Vec<OpenDoc>,
+    use_git: bool,
+) -> Vec<String> {
+    let mut opened = Vec::new();
+    for (i, file) in session.files.iter().enumerate() {
+        let unsaved = session
+            .unsaved_content
+            .get(i)
+            .map(String::as_str)
+            .filter(|text| !text.is_empty());
+        if file == UNTITLED_SESSION_ENTRY {
+            let state = buffer::default_buffer_state();
+            let saved_change_id = state.change_id;
+            let saved_signature = buffer::content_signature(&state.lines);
+            let buf_id = buffer::insert_buffer(state);
+            if let Some(text) = unsaved {
+                apply_unsaved_text(buf_id, text);
+            }
+            docs.push(OpenDoc::untitled(buf_id, saved_change_id, saved_signature));
+        } else if open_file_into(file, docs, use_git) {
+            if let Some(text) = unsaved
+                && let Some(buf_id) = docs.last().and_then(|doc| doc.view.buffer_id)
+            {
+                apply_unsaved_text(buf_id, text);
+            }
+            opened.push(file.clone());
+        }
+    }
+    opened
+}
+
+/// Replace a buffer's text with restored unsaved text as one undoable edit,
+/// so the document reads as modified and undo returns to the saved content.
+fn apply_unsaved_text(buf_id: u64, text: &str) {
+    let _ = buffer::with_buffer_mut(buf_id, |b| {
+        buffer::push_undo(b);
+        let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
+        match lines.last_mut() {
+            Some(last) if !last.ends_with('\n') => last.push('\n'),
+            Some(_) => {}
+            None => lines.push("\n".to_string()),
+        }
+        b.total_bytes = lines.iter().map(|l| l.len() as u64).sum();
+        b.lines = lines;
+        b.selections = vec![1, 1, 1, 1];
+        b.syntax_dirty_from = 1;
+        Ok(())
+    });
 }
 
 /// Check if a document has unsaved modifications.
@@ -730,28 +836,7 @@ pub(crate) fn save_project_session(
     if root == "." || root.is_empty() {
         return;
     }
-    let mut files = Vec::new();
-    let mut unsaved_content = Vec::new();
-    for doc in docs {
-        if doc.path.is_empty() {
-            files.push("__untitled__".to_string());
-            let content = doc
-                .view
-                .buffer_id
-                .and_then(|id| buffer::with_buffer(id, |b| Ok(b.lines.join(""))).ok())
-                .unwrap_or_default();
-            unsaved_content.push(content);
-        } else {
-            files.push(doc.path.clone());
-            unsaved_content.push(String::new());
-        }
-    }
-    let session = SessionData {
-        files,
-        active: active_tab,
-        active_project: root.to_string(),
-        unsaved_content,
-    };
+    let session = SessionData::capture(docs, active_tab, root);
     if let Ok(json) = serde_json::to_string_pretty(&session) {
         let _ = storage::save_text(
             userdir,
@@ -775,29 +860,8 @@ pub(crate) fn restore_project_session(
     let key = project_session_key(root);
     let data = storage::load_text(userdir, "project_session", &key).ok()??;
     let session: SessionData = serde_json::from_str(&data).ok()?;
-    for (i, file) in session.files.iter().enumerate() {
-        if file == "__untitled__" {
-            let buf_id = buffer::insert_buffer(buffer::default_buffer_state());
-            if let Some(content) = session.unsaved_content.get(i) {
-                if !content.is_empty() {
-                    let _ = buffer::with_buffer_mut(buf_id, |b| {
-                        b.lines = content.lines().map(|l| format!("{l}\n")).collect();
-                        if b.lines.is_empty() {
-                            b.lines.push("\n".to_string());
-                        }
-                        b.change_id += 1;
-                        Ok(())
-                    });
-                }
-            }
-            docs.push(OpenDoc::untitled(
-                buf_id,
-                1,
-                buffer::content_signature(&["\n".to_string()]),
-            ));
-        } else if open_file_into(file, docs, use_git) {
-            autoreload.watch(file);
-        }
+    for path in restore_session_docs(&session, docs, use_git) {
+        autoreload.watch(&path);
     }
     if docs.is_empty() {
         None
@@ -1161,5 +1225,62 @@ mod tests {
             buffer::with_buffer(buf_id, |_| Ok(())).is_err(),
             "Vec::remove of a tab must reclaim its buffer"
         );
+    }
+
+    fn doc_text(doc: &OpenDoc) -> Vec<String> {
+        buffer::with_buffer(doc.view.buffer_id.unwrap(), |b| Ok(b.lines.clone())).unwrap()
+    }
+
+    #[test]
+    fn session_restores_unsaved_edits_to_files_and_untitled_docs() {
+        let dir = std::env::temp_dir().join(format!("anvil-session-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let edited = dir.join("edited.txt");
+        let clean = dir.join("clean.txt");
+        std::fs::write(&edited, "on disk\n").unwrap();
+        std::fs::write(&clean, "untouched\n").unwrap();
+
+        let mut docs = Vec::new();
+        assert!(open_file_into(edited.to_str().unwrap(), &mut docs, false));
+        assert!(open_file_into(clean.to_str().unwrap(), &mut docs, false));
+        let untitled = buffer::insert_buffer(buffer::default_buffer_state());
+        docs.push(OpenDoc::untitled(
+            untitled,
+            1,
+            buffer::content_signature(&["\n".into()]),
+        ));
+        for (doc, text) in [(&docs[0], "edited\nin memory"), (&docs[2], "scratch")] {
+            apply_unsaved_text(doc.view.buffer_id.unwrap(), text);
+        }
+
+        let session = SessionData::capture(&docs, 1, "");
+        assert_eq!(session.unsaved_content[0], "edited\nin memory\n");
+        assert!(session.unsaved_content[1].is_empty());
+        assert_eq!(session.unsaved_content[2], "scratch\n");
+
+        let mut restored = Vec::new();
+        let opened = restore_session_docs(&session, &mut restored, false);
+        assert_eq!(opened.len(), 2);
+        assert_eq!(doc_text(&restored[0]), vec!["edited\n", "in memory\n"]);
+        assert!(doc_is_modified(&restored[0]));
+        assert_eq!(doc_text(&restored[1]), vec!["untouched\n"]);
+        assert!(!doc_is_modified(&restored[1]));
+        assert_eq!(doc_text(&restored[2]), vec!["scratch\n"]);
+        assert!(doc_is_modified(&restored[2]));
+        buffer::with_buffer_mut(restored[0].view.buffer_id.unwrap(), |b| {
+            buffer::undo(b);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(doc_text(&restored[0]), vec!["on disk\n"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_only_mode_blocks_edits_on_every_document() {
+        let buf_id = buffer::insert_buffer(buffer::default_buffer_state());
+        let doc = OpenDoc::untitled(buf_id, 1, 0);
+        assert_eq!(edit_block_reason(&doc, false), None);
+        assert_eq!(edit_block_reason(&doc, true), Some(READ_ONLY_MODE_MESSAGE));
     }
 }

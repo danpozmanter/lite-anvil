@@ -1,5 +1,22 @@
 # Change Log
 
+## [2.18.0] - 2026-12-01 - Read-only mode, focus mode, and Open Containing Folder.
+
+* `--read-only` launches Lite Anvil, Nano Anvil, or Note Anvil for viewing: documents refuse edits, and saving, creating, renaming, and deleting files, replace in files, and Git pull / push / commit / stash are refused with a status message. The window title carries a `[Read Only]` tag (visible in focus mode and the taskbar too), the status bar shows `Read Only` in the accent color, the sidebar menu leaves out New / Rename / Delete, and the launch does not overwrite the saved session.
+* `Toggle Focus Mode` in the command palette hides the sidebar, minimap, terminal, tab bar, breadcrumbs, and status bar; running it again or pressing `Esc` restores them as they were.
+* `Open Containing Folder` on the editor, tab, and sidebar right-click menus (and in the command palette) shows the file in the system file manager, with the file selected on macOS, Windows, and Linux file managers that support it.
+* Quitting Lite Anvil with unsaved edits to a file on disk keeps them: the next launch reopens the file with the edits applied, as untitled buffers already were. Undo returns to the saved content.
+* F11 / Alt+Enter toggle fullscreen, Ctrl+Alt+R restarts the editor into its saved session, Ctrl+PageUp / Ctrl+PageDown move the active tab, Ctrl+D selects the word and then adds the next occurrence as another cursor, Ctrl+L selects whole lines, and Ctrl+[ / Ctrl+] jump between blocks. These were bound by default but did nothing.
+* Format Document moves to Ctrl+Shift+I and Jump to Matching Bracket to Ctrl+Shift+B: their old keys belonged to Replace in Files and the markdown preview toggle, so they never ran.
+* Choosing a tab or sidebar context-menu entry with the keyboard (arrows and Enter) now runs it; only mouse clicks worked before.
+* Replace All replaces each match once in a single pass and a single undo step. A replacement that contains the search text no longer repeats until a 100,000-replacement cap, and large documents no longer take one full-document undo snapshot per match.
+* Replace, Replace All, Upper / Lower Case, LSP rename, and LSP code actions respect the large-file read-only setting.
+* Closing a tab to the left of the active one keeps the active document selected instead of jumping to its neighbor; Close All / Close to the Left / Close to the Right close every unmodified tab and prompt for the first modified one instead of closing nothing.
+* Tabs closed with Ctrl+W can be reopened with Reopen Closed Tab.
+* Clicking a link in the markdown preview or the terminal opens only web and mail links; links to local programs, launcher files, or other schemes show a message instead of being handed to the system opener. On Windows the URL is no longer passed through `cmd`, which interpreted `&` and `|` in it.
+* The editor exits with an error status and message when it cannot create its window or load any font, instead of exiting silently with success.
+* The user guide's sidebar menu section and keybinding example now match the editor.
+
 ## [2.17.1] - 2026-12-01 - Language-aware indentation fixes.
 
 * Gossamer, Rust, and Python files indent with 4 spaces when the file's own indentation does not settle the width: new files, files of top-level statements, and files with a single indented line no longer fall back to 2.

@@ -11,15 +11,16 @@
 // Add a new command by editing exactly one match arm here.
 
 {
-let block_large_file_edit = is_document_mutation_command(&cmd)
-    && docs
-        .get(active_tab)
-        .is_some_and(|doc| crate::editor::open_doc::doc_policy(doc).read_only);
-if block_large_file_edit {
-    info_message = Some((
-        "Large file is read-only by configuration".to_string(),
-        Instant::now(),
-    ));
+let edit_block = if is_document_mutation_command(&cmd) {
+    docs.get(active_tab)
+        .and_then(|doc| crate::editor::open_doc::edit_block_reason(doc, config.read_only))
+} else if config.read_only && is_file_write_command(&cmd) {
+    Some(crate::editor::open_doc::READ_ONLY_MODE_MESSAGE)
+} else {
+    None
+};
+if let Some(reason) = edit_block {
+    info_message = Some((reason.to_string(), Instant::now()));
 } else {
 match cmd.as_str() {
 "core:quit" => {
@@ -148,6 +149,143 @@ match cmd.as_str() {
         },
         Instant::now(),
     ));
+}
+"sidebar:new" => {
+    if let Some((path, is_dir)) = sidebar_menu_target.take() {
+        let dir = if is_dir {
+            path
+        } else {
+            std::path::Path::new(&path)
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| project_root.clone())
+        };
+        // Expand the target directory in the sidebar if
+        // it isn't already so the inline input is visible.
+        if let Some(dir_idx) = sidebar_entries
+            .iter()
+            .position(|e| e.is_dir && e.path == dir)
+        {
+            if !sidebar_entries[dir_idx].expanded {
+                sidebar_entries[dir_idx].expanded = true;
+                let depth = sidebar_entries[dir_idx].depth;
+                let children = scan_directory(
+                    &dir,
+                    depth + 1,
+                    sidebar_show_hidden,
+                );
+                for (i, child) in
+                    children.into_iter().enumerate()
+                {
+                    sidebar_entries
+                        .insert(dir_idx + 1 + i, child);
+                }
+                sidebar_watcher.watch_dir(&dir);
+            }
+        }
+        sidebar_new_file_dir = Some(dir);
+        sidebar_new_file_name.clear();
+        sidebar_new_file_cursor = 0;
+    }
+}
+"sidebar:rename" => {
+    if let Some((path, _is_dir)) = sidebar_menu_target.take() {
+        rename_source = path.clone();
+        cmdview_active = true;
+        cmdview_mode = CmdViewMode::Rename;
+        cmdview_text = path;
+        cmdview_cursor = cmdview_text.len();
+        cmdview_label = "Rename:".to_string();
+        cmdview_suggestions = Vec::new();
+        cmdview_selected = 0;
+    }
+}
+"sidebar:delete" => {
+    if let Some((path, is_dir)) = sidebar_menu_target.take() {
+        if !is_dir {
+            nag = Nag::DeleteFile { path };
+        }
+    }
+}
+"sidebar:copy-path" => {
+    if let Some((path, _)) = sidebar_menu_target.take() {
+        crate::window::set_clipboard_text(&path);
+    }
+}
+"sidebar:copy-relative-path" => {
+    if let Some((path, _)) = sidebar_menu_target.take() {
+        let rel = std::path::Path::new(&path)
+            .strip_prefix(&project_root)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| path.clone());
+        crate::window::set_clipboard_text(&rel);
+    }
+}
+"tab:copy-path" => {
+    if let Some(target) = tab_menu_target.take() {
+        if let Some(d) = docs.get(target) {
+            if !d.path.is_empty() {
+                crate::window::set_clipboard_text(&d.path);
+            }
+        }
+    }
+}
+"tab:copy-relative-path" => {
+    if let Some(target) = tab_menu_target.take() {
+        if let Some(d) = docs.get(target) {
+            if !d.path.is_empty() {
+                let rel = std::path::Path::new(&d.path)
+                    .strip_prefix(&project_root)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| d.path.clone());
+                crate::window::set_clipboard_text(&rel);
+            }
+        }
+    }
+}
+"tab:close" | "tab:close-right" | "tab:close-left" | "tab:close-all" => {
+    if let Some(target) = tab_menu_target.take() {
+        let total = docs.len();
+        let targets: Vec<usize> = match cmd.as_str() {
+            "tab:close" => (target < total).then_some(target).into_iter().collect(),
+            "tab:close-right" => ((target + 1)..total).collect(),
+            "tab:close-left" => (0..target.min(total)).collect(),
+            _ => (0..total).collect(),
+        };
+        // Clean documents close at once; a modified one stays open for the
+        // unsaved-changes prompt, so a batch close never drops edits.
+        let (modified, clean): (Vec<usize>, Vec<usize>) =
+            targets.into_iter().partition(|&i| doc_is_modified(&docs[i]));
+        for &i in clean.iter().rev() {
+            close_tab(&mut docs, i, &mut active_tab, &mut autoreload, &mut closed_tabs);
+        }
+        if let Some(&first) = modified.first() {
+            let index = first - clean.iter().filter(|&&i| i < first).count();
+            nag = Nag::UnsavedChanges {
+                message: nag_msg_close(&docs[index].name),
+                tab_to_close: Some(index),
+            };
+        }
+    }
+}
+"sidebar:open-containing-folder" => {
+    if let Some((path, _)) = sidebar_menu_target.take() {
+        crate::editor::desktop::reveal_in_file_manager(std::path::Path::new(&path));
+    }
+}
+"tab:open-containing-folder" => {
+    if let Some(d) = tab_menu_target.take().and_then(|target| docs.get(target))
+        && !d.path.is_empty()
+    {
+        crate::editor::desktop::reveal_in_file_manager(std::path::Path::new(&d.path));
+    }
+}
+"doc:open-containing-folder" => {
+    if let Some(doc) = docs.get(active_tab)
+        && !doc.path.is_empty()
+    {
+        crate::editor::desktop::reveal_in_file_manager(std::path::Path::new(&doc.path));
+    }
 }
 "doc:copy-path" => {
     if let Some(doc) = docs.get(active_tab)
@@ -311,15 +449,7 @@ match cmd.as_str() {
         if doc_is_modified(&docs[active_tab]) {
             nag = Nag::UnsavedChanges { message: nag_msg_close(&docs[active_tab].name), tab_to_close: Some(active_tab) };
         } else {
-            if let Some(d) = docs.get(active_tab) {
-                autoreload.unwatch(&d.path);
-            }
-            docs.remove(active_tab);
-            if docs.is_empty() {
-                active_tab = 0;
-            } else if active_tab >= docs.len() {
-                active_tab = docs.len() - 1;
-            }
+            close_tab(&mut docs, active_tab, &mut active_tab, &mut autoreload, &mut closed_tabs);
         }
     }
 }
@@ -328,7 +458,9 @@ match cmd.as_str() {
         if docs.iter().any(doc_is_modified) {
             nag = Nag::UnsavedChanges { message: nag_msg_quit(&docs), tab_to_close: None };
         } else {
-            save_project_session(userdir_path, &project_root, &docs, active_tab);
+            if !config.read_only {
+                save_project_session(userdir_path, &project_root, &docs, active_tab);
+            }
             save_expanded_folders(
                 &sidebar_entries,
                 userdir_path,
@@ -373,13 +505,8 @@ match cmd.as_str() {
     } else if doc_is_modified(&docs[active_tab]) {
         nag = Nag::UnsavedChanges { message: nag_msg_close(&docs[active_tab].name), tab_to_close: Some(active_tab) };
     } else {
-        autoreload.unwatch(&docs[active_tab].path);
-        docs.remove(active_tab);
-        if docs.is_empty() {
-            quit = true;
-        } else if active_tab >= docs.len() {
-            active_tab = docs.len() - 1;
-        }
+        close_tab(&mut docs, active_tab, &mut active_tab, &mut autoreload, &mut closed_tabs);
+        quit = docs.is_empty();
     }
 }
 "root:switch-to-next-tab" => {
@@ -538,6 +665,58 @@ match cmd.as_str() {
     if subsystems.has_terminal() {
         terminal.close_active();
         crate::window::force_invalidate();
+    }
+}
+"core:toggle-focus-mode" | "root:exit-focus-mode" => {
+    if let Some(restore) = focus_mode.take() {
+        sidebar_visible = restore.sidebar_visible;
+        minimap_visible = restore.minimap_visible;
+        // A terminal closed during focus mode leaves nothing to show.
+        terminal.visible = restore.terminal_visible && !terminal.terminals.is_empty();
+        terminal.focused = terminal.visible && restore.terminal_focused;
+    } else if cmd == "core:toggle-focus-mode" {
+        focus_mode = Some(FocusRestore {
+            sidebar_visible,
+            minimap_visible,
+            terminal_visible: terminal.visible,
+            terminal_focused: terminal.focused,
+        });
+        sidebar_visible = false;
+        minimap_visible = false;
+        terminal.visible = false;
+        terminal.focused = false;
+        tab_dropdown_open = false;
+    }
+}
+"core:toggle-fullscreen" => {
+    let mode = if crate::window::get_window_mode() == "fullscreen" {
+        "normal"
+    } else {
+        "fullscreen"
+    };
+    crate::window::set_window_mode(mode);
+}
+"core:restart" => {
+    if single_file_mode && docs.iter().any(doc_is_modified) {
+        info_message = Some((
+            "Save or discard your changes before restarting".to_string(),
+            Instant::now(),
+        ));
+    } else {
+        restart = true;
+        quit = true;
+    }
+}
+"root:move-tab-left" => {
+    if !single_file_mode && active_tab > 0 && active_tab < docs.len() {
+        docs.swap(active_tab, active_tab - 1);
+        active_tab -= 1;
+    }
+}
+"root:move-tab-right" => {
+    if !single_file_mode && active_tab + 1 < docs.len() {
+        docs.swap(active_tab, active_tab + 1);
+        active_tab += 1;
     }
 }
 "core:toggle-minimap" => {

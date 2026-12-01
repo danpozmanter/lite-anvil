@@ -1732,27 +1732,28 @@ pub fn get_selected_text(state: &BufferState) -> String {
     if state.selections.len() < 4 {
         return String::new();
     }
-    let (l1, c1, l2, c2) = (
+    range_text(
+        &state.lines,
         state.selections[0],
         state.selections[1],
         state.selections[2],
         state.selections[3],
-    );
+    )
+}
+
+/// Text between two 1-based positions, in either order, with `\n` between
+/// lines. Positions past the end of the text are clamped.
+pub fn range_text(lines: &[String], l1: usize, c1: usize, l2: usize, c2: usize) -> String {
     if l1 == l2 && c1 == c2 {
         return String::new();
     }
-    // Normalize so (l1,c1) <= (l2,c2).
-    let (l1, c1, l2, c2) = if l1 > l2 || (l1 == l2 && c1 > c2) {
-        (l2, c2, l1, c1)
-    } else {
-        (l1, c1, l2, c2)
-    };
+    let (l1, c1, l2, c2) = sort_positions(l1, c1, l2, c2);
     let mut result = String::new();
     for line_num in l1..=l2 {
-        if line_num > state.lines.len() {
+        if line_num > lines.len() {
             break;
         }
-        let line = &state.lines[line_num - 1];
+        let line = &lines[line_num - 1];
         let text = line.trim_end_matches('\n');
         let start = if line_num == l1 {
             c1.saturating_sub(1)

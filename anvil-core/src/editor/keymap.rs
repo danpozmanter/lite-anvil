@@ -172,14 +172,6 @@ const DEFAULT_BINDINGS: &[(&str, &[&str])] = &[
     ("ctrl+alt+r", &["core:restart"]),
     ("alt+return", &["core:toggle-fullscreen"]),
     ("f11", &["core:toggle-fullscreen"]),
-    ("alt+shift+j", &["root:split-left"]),
-    ("alt+shift+l", &["root:split-right"]),
-    ("alt+shift+i", &["root:split-up"]),
-    ("alt+shift+k", &["root:split-down"]),
-    ("alt+j", &["root:switch-to-left"]),
-    ("alt+l", &["root:switch-to-right"]),
-    ("alt+i", &["root:switch-to-up"]),
-    ("alt+k", &["root:switch-to-down"]),
     ("ctrl+w", &["root:close"]),
     ("ctrl+tab", &["root:switch-to-next-tab"]),
     ("ctrl+shift+tab", &["root:switch-to-previous-tab"]),
@@ -342,8 +334,8 @@ const DEFAULT_BINDINGS: &[(&str, &[&str])] = &[
     ("alt+z", &["core:toggle-line-wrapping"]),
     ("ctrl+alt+s", &["doc:save-all"]),
     ("f2", &["lsp:rename"]),
-    ("shift+alt+f", &["doc:format"]),
-    ("ctrl+shift+m", &["doc:match-bracket"]),
+    ("ctrl+shift+i", &["doc:format"]),
+    ("ctrl+shift+b", &["doc:match-bracket"]),
     ("ctrl+shift+a", &["lsp:code-action"]),
     ("ctrl+shift+h", &["core:toggle-whitespace"]),
     ("ctrl+shift+f", &["core:project-search"]),
@@ -566,6 +558,16 @@ mod tests {
     #[test]
     fn normalize_stroke_orders_alt_after_ctrl_before_shift() {
         assert_eq!(normalize_stroke("shift+alt+ctrl+x"), "ctrl+alt+shift+x");
+    }
+
+    #[test]
+    fn default_bindings_never_share_a_stroke() {
+        let mut seen = std::collections::HashMap::new();
+        for (stroke, cmds) in DEFAULT_BINDINGS {
+            if let Some(earlier) = seen.insert(normalize_stroke(stroke), cmds) {
+                panic!("{stroke} is bound to both {earlier:?} and {cmds:?}");
+            }
+        }
     }
 
     #[test]

@@ -39,7 +39,10 @@ I do not intend to maintain or support this in any way, but wanted to share the 
 - **Minimap** with syntax-colored blocks, click to scroll
 - **Language-aware line comments** -- Ctrl+/ picks the correct marker for 51 languages
 - **51 built-in syntax grammars** including Rust, Go, Python, TypeScript, C, C++, Java, and more
-- **Session restore** -- open files, active tab, font scale persist across restarts
+- **Session restore** -- open files, unsaved edits, active tab, and font scale persist across restarts
+- **Read-only mode** -- `lite-anvil --read-only [path]` opens files for viewing; edits and file writes are refused
+- **Focus mode** -- `Toggle Focus Mode` in the command palette hides the sidebar, minimap, terminal, tabs, and status bar; `Esc` restores them
+- **Open Containing Folder** -- reveal a file in the system file manager from the editor, tab, or sidebar menu
 - **Portable mode** -- a `user/` folder next to the executable keeps all config and state alongside it, one subdirectory per app
 - **Native file watching** via inotify for external-change detection
 - **JSON-backed color themes** (`data/assets/themes/*.json`) with runtime cycling (Ctrl+Shift+P)
@@ -109,6 +112,7 @@ cargo build --release
 
 # Run
 ./target/release/lite-anvil [path]
+./target/release/lite-anvil --read-only [path]   # view without editing
 ```
 
 Rust 1.85+ required. See [BUILDING.md](BUILDING.md) for full instructions

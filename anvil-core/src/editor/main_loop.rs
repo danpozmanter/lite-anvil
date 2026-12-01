@@ -50,8 +50,8 @@ pub(crate) fn can_open_another_tab(_current: usize) -> bool {
 }
 
 /// Commands which can change the active document's content or edit metadata.
-/// Used to enforce configured read-only behavior for large files at every
-/// command-dispatch entry point.
+/// Refused at every command-dispatch entry point while the document is
+/// read-only, by the large-file policy or by read-only mode.
 fn is_document_mutation_command(command: &str) -> bool {
     matches!(
         command,
@@ -79,7 +79,32 @@ fn is_document_mutation_command(command: &str) -> bool {
             | "doc:duplicate-lines"
             | "doc:delete-lines"
             | "doc:join-lines"
+            | "doc:upper-case"
+            | "doc:lower-case"
             | "core:sort-lines"
+            | "lsp:rename"
+            | "lsp:code-action"
+    )
+}
+
+/// Commands which create, save, rename, or delete files, or change the
+/// repository. Refused in read-only mode, which leaves the disk untouched.
+fn is_file_write_command(command: &str) -> bool {
+    matches!(
+        command,
+        "doc:save"
+            | "doc:save-as"
+            | "doc:save-all"
+            | "core:new-doc"
+            | "core:project-replace"
+            | "notes:delete-current"
+            | "sidebar:new"
+            | "sidebar:rename"
+            | "sidebar:delete"
+            | "git:pull"
+            | "git:push"
+            | "git:commit"
+            | "git:stash"
     )
 }
 
@@ -655,25 +680,23 @@ fn truncate_tab_name(name: &str, max_chars: usize) -> String {
     format!("{prefix}...")
 }
 
-fn push_path_copy_items(items: &mut Vec<MenuItem>, copy_command: &str, relative_command: &str) {
-    items.push(MenuItem {
-        text: String::new(),
-        info: None,
-        command: None,
-        separator: true,
-    });
-    items.push(MenuItem {
-        text: "Copy Path".into(),
-        info: None,
-        command: Some(copy_command.into()),
-        separator: false,
-    });
-    items.push(MenuItem {
-        text: "Copy Relative Path".into(),
-        info: None,
-        command: Some(relative_command.into()),
-        separator: false,
-    });
+/// Append the path entries for a file-backed menu target: copy its path, copy
+/// it relative to the project, and show it in the system file manager.
+/// `scope` is the command namespace that resolves the target (`tab`,
+/// `sidebar`, or `doc`). A divider separates them from earlier entries.
+fn push_path_items(items: &mut Vec<MenuItem>, scope: &str) {
+    if !items.is_empty() {
+        items.push(MenuItem::separator());
+    }
+    items.push(MenuItem::action("Copy Path", format!("{scope}:copy-path")));
+    items.push(MenuItem::action(
+        "Copy Relative Path",
+        format!("{scope}:copy-relative-path"),
+    ));
+    items.push(MenuItem::action(
+        "Open Containing Folder",
+        format!("{scope}:open-containing-folder"),
+    ));
 }
 
 /// Map a Markdown fenced-code `lang` tag (e.g. from ```` ```python ````) to
@@ -702,7 +725,9 @@ fn markdown_lang_to_ext(lang: &str) -> &str {
     }
 }
 
-/// Run the editor main loop. Returns true if restart requested.
+/// Run the editor main loop until quit, relaunching the editor afterwards
+/// when a restart was requested. Fails when the window or every font cannot
+/// be set up.
 #[cfg(feature = "sdl")]
 pub fn run(
     mut config: NativeConfig,
@@ -710,7 +735,7 @@ pub fn run(
     datadir: &str,
     userdir: &str,
     subsystems: crate::editor::subsystems::EditorSubsystems,
-) -> bool {
+) -> anyhow::Result<()> {
     let single_file_mode = !subsystems.has_sidebar();
     SINGLE_FILE_MODE.with(|c| c.set(single_file_mode));
     MAX_OPEN_TABS.with(|c| c.set(config.max_tabs.max(1) as usize));
@@ -746,10 +771,8 @@ pub fn run(
         } else {
             "Nano Anvil"
         };
-        if let Err(e) = crate::window::create_window(window_title) {
-            log::error!("Window creation failed: {e}");
-            return false;
-        }
+        crate::window::create_window(window_title)
+            .map_err(|e| anyhow::anyhow!("window creation failed: {e}"))?;
     }
 
     // Restore saved window size/position.
@@ -798,9 +821,7 @@ pub fn run(
             match load_fonts(&config, datadir) {
                 Ok(ctx) => ctx,
                 Err(e2) => {
-                    log::error!("Default font loading also failed: {e2}");
-                    eprintln!("Error: could not load any fonts. {e2}");
-                    return false;
+                    return Err(anyhow::anyhow!("could not load any fonts: {e2}"));
                 }
             }
         }
@@ -957,30 +978,7 @@ pub fn run(
         if let Ok(Some(data)) = storage::load_text(userdir_path, "session", "files") {
             if let Ok(session) = serde_json::from_str::<crate::editor::open_doc::SessionData>(&data)
             {
-                for (i, file) in session.files.iter().enumerate() {
-                    if file == "__untitled__" {
-                        let buf_id = buffer::insert_buffer(buffer::default_buffer_state());
-                        if let Some(content) = session.unsaved_content.get(i) {
-                            if !content.is_empty() {
-                                let _ = buffer::with_buffer_mut(buf_id, |b| {
-                                    b.lines = content.lines().map(|l| format!("{l}\n")).collect();
-                                    if b.lines.is_empty() {
-                                        b.lines.push("\n".to_string());
-                                    }
-                                    b.change_id += 1;
-                                    Ok(())
-                                });
-                            }
-                        }
-                        docs.push(OpenDoc::untitled(
-                            buf_id,
-                            1,
-                            buffer::content_signature(&["\n".to_string()]),
-                        ));
-                    } else {
-                        open_file_into(file, &mut docs, use_git());
-                    }
-                }
+                crate::editor::open_doc::restore_session_docs(&session, &mut docs, use_git());
                 if session.active < docs.len() {
                     active_tab = session.active;
                 }
@@ -1180,6 +1178,8 @@ pub fn run(
     let fps = config.fps as f64;
     let mut redraw = true;
     let mut quit = false;
+    // Set with `quit` when the editor should relaunch itself after shutting down.
+    let mut restart = false;
     let mut window_title = String::new();
     // Cached (path, language-name) for the status bar so the syntax-entry glob
     // scan is not repeated on every redraw while the same file stays active.
@@ -1408,6 +1408,8 @@ pub fn run(
             "notes:delete-current",
             "test:run-all",
             "test:run-in-current-file",
+            "core:toggle-focus-mode",
+            "doc:open-containing-folder",
         ];
         for cmd in palette_extras {
             if seen.insert((*cmd).to_string()) {
@@ -1952,6 +1954,8 @@ pub fn run(
 
     // Minimap state.
     let mut minimap_visible = false;
+    // Set while focus mode hides the surrounding panels, holding what to restore.
+    let mut focus_mode: Option<FocusRestore> = None;
     // Line wrap is on by default, and the preference is persisted across
     // sessions so a user who explicitly disables it still sees no wrap the
     // next time they launch.
@@ -3148,7 +3152,7 @@ pub fn run(
                                             if docs.iter().any(doc_is_modified) {
                                                 nag = Nag::UnsavedChanges { message: nag_msg_quit(&docs), tab_to_close: None };
                                             } else {
-                                                if subsystems.has_sidebar() {
+                                                if subsystems.has_sidebar() && !config.read_only {
                                                     save_project_session(
                                                         userdir_path,
                                                         &project_root,
@@ -3233,7 +3237,7 @@ pub fn run(
                                             if docs.iter().any(doc_is_modified) {
                                                 nag = Nag::UnsavedChanges { message: nag_msg_quit(&docs), tab_to_close: None };
                                             } else {
-                                                if subsystems.has_sidebar() {
+                                                if subsystems.has_sidebar() && !config.read_only {
                                                     save_project_session(
                                                         userdir_path,
                                                         &project_root,
@@ -4201,12 +4205,13 @@ pub fn run(
                         if mods.ctrl && mods.shift && !mods.alt && key == "a" {
                             let (_, wh, _, _) = crate::window::get_window_size();
                             let win_h = wh as f64;
-                            let status_h_a = style.font_height + style.padding_y * 2.0;
-                            let tab_h_a = if !single_file_mode && !docs.is_empty() {
-                                style.font_height + style.padding_y * 3.0
-                            } else {
-                                0.0
-                            };
+                            let status_h_a = status_bar_height(&style, focus_mode.is_some());
+                            let tab_h_a = tab_bar_height(
+                                &style,
+                                single_file_mode,
+                                focus_mode.is_some(),
+                                docs.len(),
+                            );
                             let terminal_h_a = (win_h * 0.3)
                                 .min(win_h - tab_h_a - status_h_a - 50.0)
                                 .max(80.0);
@@ -4252,12 +4257,14 @@ pub fn run(
                                         // Recompute rows_visible from current geometry.
                                         let (_, wh, _, _) = crate::window::get_window_size();
                                         let win_h = wh as f64;
-                                        let status_h_c = style.font_height + style.padding_y * 2.0;
-                                        let tab_h_c = if !single_file_mode && !docs.is_empty() {
-                                            style.font_height + style.padding_y * 3.0
-                                        } else {
-                                            0.0
-                                        };
+                                        let status_h_c =
+                                            status_bar_height(&style, focus_mode.is_some());
+                                        let tab_h_c = tab_bar_height(
+                                            &style,
+                                            single_file_mode,
+                                            focus_mode.is_some(),
+                                            docs.len(),
+                                        );
                                         let terminal_h_c = (win_h * 0.3)
                                             .min(win_h - tab_h_c - status_h_c - 50.0)
                                             .max(80.0);
@@ -4674,16 +4681,16 @@ pub fn run(
                         match key.as_str() {
                             "y" | "Y" | "return" | "keypad enter" => {
                                 // Yes: discard unsaved changes and proceed.
-                                if let Some(idx) = tab_to_close {
-                                    if let Some(d) = docs.get(idx) {
-                                        autoreload.unwatch(&d.path);
-                                    }
-                                    docs.remove(idx);
-                                    if docs.is_empty() {
-                                        active_tab = 0;
-                                    } else if idx <= active_tab {
-                                        active_tab = active_tab.saturating_sub(1);
-                                    }
+                                if let Some(idx) = tab_to_close
+                                    && idx < docs.len()
+                                {
+                                    close_tab(
+                                        &mut docs,
+                                        idx,
+                                        &mut active_tab,
+                                        &mut autoreload,
+                                        &mut closed_tabs,
+                                    );
                                 } else if let Some((path, goto_line)) = pending_open.take() {
                                     // The nag came from a parked file open:
                                     // complete it now, discarding the unsaved
@@ -5151,6 +5158,68 @@ pub fn run(
                             redraw = true;
                             continue;
                         }
+                        let enter = matches!(key.as_str(), "return" | "keypad enter");
+                        let replace_all_key = replace_active
+                            && ((enter && mods.ctrl && mods.shift) || (key == "a" && mods.alt));
+                        let replace_one_key = replace_active && enter && mods.ctrl && !mods.shift;
+                        if replace_all_key || replace_one_key {
+                            if let Some(doc) = docs.get_mut(active_tab) {
+                                if let Some(reason) = crate::editor::open_doc::edit_block_reason(
+                                    doc,
+                                    config.read_only,
+                                ) {
+                                    info_message = Some((reason.to_string(), Instant::now()));
+                                } else {
+                                    let sel = if find_in_selection {
+                                        find_selection_range
+                                    } else {
+                                        None
+                                    };
+                                    let dv = &mut doc.view;
+                                    if replace_all_key {
+                                        let matches = compute_find_matches_filtered(
+                                            dv,
+                                            &find_query,
+                                            find_use_regex,
+                                            find_whole_word,
+                                            find_case_insensitive,
+                                            sel,
+                                        );
+                                        let count = replace_matches(dv, &matches, &replace_query);
+                                        find_matches.clear();
+                                        find_current = None;
+                                        info_message = Some((
+                                            format!("Replaced {count} occurrence(s)"),
+                                            Instant::now(),
+                                        ));
+                                    } else {
+                                        replace_current_match(dv, &find_query, &replace_query);
+                                        find_matches = compute_find_matches_filtered(
+                                            dv,
+                                            &find_query,
+                                            find_use_regex,
+                                            find_whole_word,
+                                            find_case_insensitive,
+                                            sel,
+                                        );
+                                        find_current = None;
+                                        if !find_matches.is_empty() {
+                                            let (cl, cc) = doc_cursor(dv);
+                                            let idx = find_match_at_or_after(&find_matches, cl, cc)
+                                                .unwrap_or(0);
+                                            find_current = Some(idx);
+                                            select_find_match(
+                                                dv,
+                                                find_matches[idx],
+                                                replace_active,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            redraw = true;
+                            continue;
+                        }
                         match key.as_str() {
                             "escape" => {
                                 find_active = false;
@@ -5191,152 +5260,6 @@ pub fn run(
                                         find_current = Some(idx);
                                         select_find_match(dv, find_matches[idx], replace_active);
                                     }
-                                }
-                                redraw = true;
-                                continue;
-                            }
-                            "return" | "keypad enter"
-                                if mods.ctrl && mods.shift && replace_active =>
-                            {
-                                if let Some(doc) = docs.get_mut(active_tab) {
-                                    let dv = &mut doc.view;
-                                    let mut count = 0usize;
-                                    loop {
-                                        let sel = if find_in_selection {
-                                            find_selection_range
-                                        } else {
-                                            None
-                                        };
-                                        let matches = compute_find_matches_filtered(
-                                            dv,
-                                            &find_query,
-                                            find_use_regex,
-                                            find_whole_word,
-                                            find_case_insensitive,
-                                            sel,
-                                        );
-                                        if matches.is_empty() {
-                                            break;
-                                        }
-                                        select_find_match(dv, matches[0], replace_active);
-                                        replace_current_match(dv, &find_query, &replace_query);
-                                        count += 1;
-                                        if count > 100_000 {
-                                            break;
-                                        }
-                                    }
-                                    find_matches.clear();
-                                    find_current = None;
-                                    info_message = Some((
-                                        format!("Replaced {count} occurrence(s)"),
-                                        Instant::now(),
-                                    ));
-                                }
-                                redraw = true;
-                                continue;
-                            }
-                            "return" | "keypad enter"
-                                if mods.ctrl && !mods.shift && replace_active =>
-                            {
-                                if let Some(doc) = docs.get_mut(active_tab) {
-                                    let dv = &mut doc.view;
-                                    replace_current_match(dv, &find_query, &replace_query);
-                                    let sel = if find_in_selection {
-                                        find_selection_range
-                                    } else {
-                                        None
-                                    };
-                                    find_matches = compute_find_matches_filtered(
-                                        dv,
-                                        &find_query,
-                                        find_use_regex,
-                                        find_whole_word,
-                                        find_case_insensitive,
-                                        sel,
-                                    );
-                                    if !find_matches.is_empty() {
-                                        let (cl, cc) = doc_cursor(dv);
-                                        let idx = find_match_at_or_after(&find_matches, cl, cc)
-                                            .unwrap_or(0);
-                                        find_current = Some(idx);
-                                        select_find_match(dv, find_matches[idx], replace_active);
-                                    } else {
-                                        find_current = None;
-                                    }
-                                }
-                                redraw = true;
-                                continue;
-                            }
-                            "r" if mods.alt && replace_active => {
-                                // Alt+R: replace current match (NoteSquirrel parity).
-                                if let Some(doc) = docs.get_mut(active_tab) {
-                                    let dv = &mut doc.view;
-                                    replace_current_match(dv, &find_query, &replace_query);
-                                    let sel = if find_in_selection {
-                                        find_selection_range
-                                    } else {
-                                        None
-                                    };
-                                    find_matches = compute_find_matches_filtered(
-                                        dv,
-                                        &find_query,
-                                        find_use_regex,
-                                        find_whole_word,
-                                        find_case_insensitive,
-                                        sel,
-                                    );
-                                    if !find_matches.is_empty() {
-                                        let (cl, cc) = doc_cursor(dv);
-                                        let idx = find_match_at_or_after(&find_matches, cl, cc)
-                                            .unwrap_or(0);
-                                        find_current = Some(idx);
-                                        select_find_match(dv, find_matches[idx], replace_active);
-                                    } else {
-                                        find_current = None;
-                                    }
-                                }
-                                redraw = true;
-                                continue;
-                            }
-                            "a" if mods.alt && replace_active => {
-                                // Alt+A: replace all matches (NoteSquirrel parity).
-                                // Drives `replace_current_match` in a loop
-                                // since lite-anvil doesn't have a separate
-                                // bulk-replace primitive for the in-buffer
-                                // find bar.
-                                if let Some(doc) = docs.get_mut(active_tab) {
-                                    let dv = &mut doc.view;
-                                    let mut count = 0usize;
-                                    loop {
-                                        let sel = if find_in_selection {
-                                            find_selection_range
-                                        } else {
-                                            None
-                                        };
-                                        let matches = compute_find_matches_filtered(
-                                            dv,
-                                            &find_query,
-                                            find_use_regex,
-                                            find_whole_word,
-                                            find_case_insensitive,
-                                            sel,
-                                        );
-                                        if matches.is_empty() {
-                                            break;
-                                        }
-                                        select_find_match(dv, matches[0], replace_active);
-                                        replace_current_match(dv, &find_query, &replace_query);
-                                        count += 1;
-                                        if count > 100_000 {
-                                            break;
-                                        }
-                                    }
-                                    find_matches.clear();
-                                    find_current = None;
-                                    info_message = Some((
-                                        format!("Replaced {count} occurrence(s)"),
-                                        Instant::now(),
-                                    ));
                                 }
                                 redraw = true;
                                 continue;
@@ -5828,14 +5751,10 @@ pub fn run(
                         redraw = true;
                         continue;
                     }
-                    if docs
-                        .get(active_tab)
-                        .is_some_and(|doc| crate::editor::open_doc::doc_policy(doc).read_only)
-                    {
-                        info_message = Some((
-                            "Large file is read-only by configuration".to_string(),
-                            Instant::now(),
-                        ));
+                    if let Some(reason) = docs.get(active_tab).and_then(|doc| {
+                        crate::editor::open_doc::edit_block_reason(doc, config.read_only)
+                    }) {
+                        info_message = Some((reason.to_string(), Instant::now()));
                         redraw = true;
                         continue;
                     }
@@ -6156,14 +6075,16 @@ pub fn run(
                                     if *x >= bx && *x <= bx + lw {
                                         if i == 0 {
                                             // Yes: discard unsaved changes and proceed.
-                                            if let Some(idx) = tab_to_close {
-                                                if let Some(d) = docs.get(idx) {
-                                                    autoreload.unwatch(&d.path);
-                                                }
-                                                docs.remove(idx);
-                                                if active_tab >= docs.len() && !docs.is_empty() {
-                                                    active_tab = docs.len() - 1;
-                                                }
+                                            if let Some(idx) = tab_to_close
+                                                && idx < docs.len()
+                                            {
+                                                close_tab(
+                                                    &mut docs,
+                                                    idx,
+                                                    &mut active_tab,
+                                                    &mut autoreload,
+                                                    &mut closed_tabs,
+                                                );
                                             } else if let Some((path, goto_line)) =
                                                 pending_open.take()
                                             {
@@ -6245,184 +6166,6 @@ pub fn run(
                                 if let Some(ref cmd) = item.command {
                                     let cmd = cmd.clone();
                                     context_menu.hide();
-                                    if cmd == "sidebar:new" {
-                                        if let Some((path, is_dir)) = sidebar_menu_target.take() {
-                                            let dir = if is_dir {
-                                                path
-                                            } else {
-                                                std::path::Path::new(&path)
-                                                    .parent()
-                                                    .map(|p| p.to_string_lossy().to_string())
-                                                    .unwrap_or_else(|| project_root.clone())
-                                            };
-                                            // Expand the target directory in the sidebar if
-                                            // it isn't already so the inline input is visible.
-                                            if let Some(dir_idx) = sidebar_entries
-                                                .iter()
-                                                .position(|e| e.is_dir && e.path == dir)
-                                            {
-                                                if !sidebar_entries[dir_idx].expanded {
-                                                    sidebar_entries[dir_idx].expanded = true;
-                                                    let depth = sidebar_entries[dir_idx].depth;
-                                                    let children = scan_directory(
-                                                        &dir,
-                                                        depth + 1,
-                                                        sidebar_show_hidden,
-                                                    );
-                                                    for (i, child) in
-                                                        children.into_iter().enumerate()
-                                                    {
-                                                        sidebar_entries
-                                                            .insert(dir_idx + 1 + i, child);
-                                                    }
-                                                    sidebar_watcher.watch_dir(&dir);
-                                                }
-                                            }
-                                            sidebar_new_file_dir = Some(dir);
-                                            sidebar_new_file_name.clear();
-                                            sidebar_new_file_cursor = 0;
-                                        }
-                                        redraw = true;
-                                        continue;
-                                    }
-                                    if cmd == "sidebar:rename" {
-                                        if let Some((path, _is_dir)) = sidebar_menu_target.take() {
-                                            rename_source = path.clone();
-                                            cmdview_active = true;
-                                            cmdview_mode = CmdViewMode::Rename;
-                                            cmdview_text = path;
-                                            cmdview_cursor = cmdview_text.len();
-                                            cmdview_label = "Rename:".to_string();
-                                            cmdview_suggestions = Vec::new();
-                                            cmdview_selected = 0;
-                                        }
-                                        redraw = true;
-                                        continue;
-                                    }
-                                    if cmd == "sidebar:delete" {
-                                        if let Some((path, is_dir)) = sidebar_menu_target.take() {
-                                            if !is_dir {
-                                                nag = Nag::DeleteFile { path };
-                                            }
-                                        }
-                                        redraw = true;
-                                        continue;
-                                    }
-                                    if cmd == "sidebar:copy-path" {
-                                        if let Some((path, _)) = sidebar_menu_target.take() {
-                                            crate::window::set_clipboard_text(&path);
-                                        }
-                                        redraw = true;
-                                        continue;
-                                    }
-                                    if cmd == "sidebar:copy-relative-path" {
-                                        if let Some((path, _)) = sidebar_menu_target.take() {
-                                            let rel = std::path::Path::new(&path)
-                                                .strip_prefix(&project_root)
-                                                .map(|p| p.to_string_lossy().into_owned())
-                                                .unwrap_or_else(|_| path.clone());
-                                            crate::window::set_clipboard_text(&rel);
-                                        }
-                                        redraw = true;
-                                        continue;
-                                    }
-                                    if cmd.starts_with("test:") {
-                                        let cmd: String = cmd;
-                                        include!("commands_dispatch.rs");
-                                        redraw = true;
-                                        continue;
-                                    }
-                                    if cmd == "tab:copy-path" {
-                                        if let Some(target) = tab_menu_target.take() {
-                                            if let Some(d) = docs.get(target) {
-                                                if !d.path.is_empty() {
-                                                    crate::window::set_clipboard_text(&d.path);
-                                                }
-                                            }
-                                        }
-                                        redraw = true;
-                                        continue;
-                                    }
-                                    if cmd == "tab:copy-relative-path" {
-                                        if let Some(target) = tab_menu_target.take() {
-                                            if let Some(d) = docs.get(target) {
-                                                if !d.path.is_empty() {
-                                                    let rel = std::path::Path::new(&d.path)
-                                                        .strip_prefix(&project_root)
-                                                        .map(|p| p.to_string_lossy().into_owned())
-                                                        .unwrap_or_else(|_| d.path.clone());
-                                                    crate::window::set_clipboard_text(&rel);
-                                                }
-                                            }
-                                        }
-                                        redraw = true;
-                                        continue;
-                                    }
-                                    if cmd.starts_with("tab:close") {
-                                        if let Some(target) = tab_menu_target.take() {
-                                            // `indices` is built in reverse so
-                                            // removing by index stays valid as the
-                                            // list shrinks.
-                                            let total = docs.len();
-                                            let indices: Vec<usize> = match cmd.as_str() {
-                                                "tab:close" => {
-                                                    if target < total {
-                                                        vec![target]
-                                                    } else {
-                                                        vec![]
-                                                    }
-                                                }
-                                                "tab:close-right" => {
-                                                    ((target + 1)..total).rev().collect()
-                                                }
-                                                "tab:close-left" => (0..target).rev().collect(),
-                                                "tab:close-all" => (0..total).rev().collect(),
-                                                _ => vec![],
-                                            };
-                                            // If any targeted doc is modified, nag
-                                            // on the first modified one and skip
-                                            // the rest — matches the close-button
-                                            // safety net so we don't silently drop
-                                            // unsaved buffers in a batch op.
-                                            let first_mod =
-                                                indices.iter().rev().copied().find(|&i| {
-                                                    docs.get(i).is_some_and(doc_is_modified)
-                                                });
-                                            if let Some(i) = first_mod {
-                                                let name = docs[i].name.clone();
-                                                nag = Nag::UnsavedChanges {
-                                                    message: nag_msg_close(&name),
-                                                    tab_to_close: Some(i),
-                                                };
-                                            } else {
-                                                for i in indices {
-                                                    if let Some(d) = docs.get(i) {
-                                                        autoreload.unwatch(&d.path);
-                                                        if !d.path.is_empty() {
-                                                            closed_tabs.retain(|p| p != &d.path);
-                                                            closed_tabs.push(d.path.clone());
-                                                            if closed_tabs.len() > 25 {
-                                                                closed_tabs.remove(0);
-                                                            }
-                                                        }
-                                                    }
-                                                    docs.remove(i);
-                                                }
-                                                if active_tab >= docs.len() && !docs.is_empty() {
-                                                    active_tab = docs.len() - 1;
-                                                } else if docs.is_empty() {
-                                                    active_tab = 0;
-                                                } else if cmd == "tab:close-left" {
-                                                    // The active tab's index
-                                                    // shifted by the number of
-                                                    // docs removed from the left.
-                                                    active_tab = active_tab.saturating_sub(target);
-                                                }
-                                            }
-                                        }
-                                        redraw = true;
-                                        continue;
-                                    }
                                     {
                                         include!("commands_dispatch.rs");
                                     }
@@ -6442,11 +6185,12 @@ pub fn run(
                         // dropdown button or empty tab-bar space are swallowed so
                         // the doc Cut/Copy/Paste menu doesn't spawn off-screen at
                         // the far right of the window.
-                        let tab_h_rc = if !single_file_mode && !docs.is_empty() {
-                            style.font_height + style.padding_y * 3.0
-                        } else {
-                            0.0
-                        };
+                        let tab_h_rc = tab_bar_height(
+                            &style,
+                            single_file_mode,
+                            focus_mode.is_some(),
+                            docs.len(),
+                        );
                         if *y < tab_h_rc {
                             use crate::editor::view::DrawContext as _;
                             let sidebar_w_tab = if subsystems.has_sidebar() && sidebar_visible {
@@ -6551,11 +6295,7 @@ pub fn run(
                                 // true` is a divider row, not a label; the
                                 // real entries follow.
                                 if docs.get(i).is_some_and(|d| !d.path.is_empty()) {
-                                    push_path_copy_items(
-                                        &mut items,
-                                        "tab:copy-path",
-                                        "tab:copy-relative-path",
-                                    );
+                                    push_path_items(&mut items, "tab");
                                 }
                                 // Estimate the menu size and clamp its origin so
                                 // it never renders off-screen. The context menu's
@@ -6619,40 +6359,21 @@ pub fn run(
                             if click_idx >= 0 && (click_idx as usize) < sidebar_entries.len() {
                                 let entry = &sidebar_entries[click_idx as usize];
                                 sidebar_menu_target = Some((entry.path.clone(), entry.is_dir));
-                                let mut items = vec![MenuItem {
-                                    text: "New".into(),
-                                    info: None,
-                                    command: Some("sidebar:new".into()),
-                                    separator: false,
-                                }];
+                                // Read-only mode leaves the disk untouched, so
+                                // the file-changing entries are left out.
                                 // Rename / Delete are only offered for files;
                                 // directories would need recursive path-fixup
                                 // across open tabs.
-                                if !entry.is_dir {
-                                    items.push(MenuItem {
-                                        text: String::new(),
-                                        info: None,
-                                        command: None,
-                                        separator: true,
-                                    });
-                                    items.push(MenuItem {
-                                        text: "Rename".into(),
-                                        info: None,
-                                        command: Some("sidebar:rename".into()),
-                                        separator: false,
-                                    });
-                                    items.push(MenuItem {
-                                        text: "Delete".into(),
-                                        info: None,
-                                        command: Some("sidebar:delete".into()),
-                                        separator: false,
-                                    });
+                                let mut items = Vec::new();
+                                if !config.read_only {
+                                    items.push(MenuItem::action("New", "sidebar:new"));
+                                    if !entry.is_dir {
+                                        items.push(MenuItem::separator());
+                                        items.push(MenuItem::action("Rename", "sidebar:rename"));
+                                        items.push(MenuItem::action("Delete", "sidebar:delete"));
+                                    }
                                 }
-                                push_path_copy_items(
-                                    &mut items,
-                                    "sidebar:copy-path",
-                                    "sidebar:copy-relative-path",
-                                );
+                                push_path_items(&mut items, "sidebar");
                                 context_menu.show(*x, *y, items);
                                 redraw = true;
                                 continue;
@@ -6711,11 +6432,7 @@ pub fn run(
                         let active_doc_path =
                             docs.get(active_tab).map(|d| d.path.as_str()).unwrap_or("");
                         if !active_doc_path.is_empty() {
-                            push_path_copy_items(
-                                &mut items,
-                                "doc:copy-path",
-                                "doc:copy-relative-path",
-                            );
+                            push_path_items(&mut items, "doc");
                             // Notes carry their own list entry rather than a
                             // path the user works with, so Note-Anvil leaves
                             // the metadata popup out of the menu.
@@ -7153,11 +6870,8 @@ pub fn run(
                     }
 
                     // Tab bar click detection.
-                    let tab_h = if !single_file_mode && !docs.is_empty() {
-                        style.font_height + style.padding_y * 3.0
-                    } else {
-                        0.0
-                    };
+                    let tab_h =
+                        tab_bar_height(&style, single_file_mode, focus_mode.is_some(), docs.len());
 
                     // Overflow dropdown handling: if the list is open, clicks inside
                     // the list pick that tab; clicks elsewhere close it. If it's
@@ -7308,18 +7022,13 @@ pub fn run(
                                             tab_to_close: Some(i),
                                         };
                                     } else {
-                                        autoreload.unwatch(&doc.path);
-                                        if !doc.path.is_empty() {
-                                            closed_tabs.retain(|p| p != &doc.path);
-                                            closed_tabs.push(doc.path.clone());
-                                            if closed_tabs.len() > 25 {
-                                                closed_tabs.remove(0);
-                                            }
-                                        }
-                                        docs.remove(i);
-                                        if active_tab >= docs.len() && !docs.is_empty() {
-                                            active_tab = docs.len() - 1;
-                                        }
+                                        close_tab(
+                                            &mut docs,
+                                            i,
+                                            &mut active_tab,
+                                            &mut autoreload,
+                                            &mut closed_tabs,
+                                        );
                                     }
                                     clicked_close = true;
                                 } else {
@@ -7346,7 +7055,7 @@ pub fn run(
                         let (ww, wh, _, _) = crate::window::get_window_size();
                         let win_w = ww as f64;
                         let win_h = wh as f64;
-                        let status_h_click = style.font_height + style.padding_y * 2.0;
+                        let status_h_click = status_bar_height(&style, focus_mode.is_some());
                         let terminal_h_click = (win_h * 0.3)
                             .min(win_h - tab_h - status_h_click - 50.0)
                             .max(80.0);
@@ -7463,9 +7172,14 @@ pub fn run(
                                             {
                                                 match link {
                                                     TermLink::Url(url) => {
-                                                        crate::editor::markdown_preview::open_url(
-                                                            &url,
-                                                        )
+                                                        if !crate::editor::desktop::open_url(&url) {
+                                                            info_message = Some((
+                                                                format!(
+                                                                    "Only web and mail links open: {url}"
+                                                                ),
+                                                                Instant::now(),
+                                                            ));
+                                                        }
                                                     }
                                                     TermLink::Location {
                                                         path,
@@ -7677,13 +7391,11 @@ pub fn run(
                                     .find(|r| *x >= r.x1 && *x <= r.x2 && *y >= r.y1 && *y <= r.y2)
                                     .cloned();
                                 if let Some(cb) = cb {
-                                    let large_read_only =
-                                        crate::editor::open_doc::doc_policy(doc).read_only;
-                                    if large_read_only {
-                                        info_message = Some((
-                                            "Large file is read-only by configuration".to_string(),
-                                            Instant::now(),
-                                        ));
+                                    if let Some(reason) = crate::editor::open_doc::edit_block_reason(
+                                        doc,
+                                        config.read_only,
+                                    ) {
+                                        info_message = Some((reason.to_string(), Instant::now()));
                                     } else if let Some(buf_id) = doc.view.buffer_id {
                                         let src =
                                             buffer::with_buffer(buf_id, |b| Ok(b.lines.join("")))
@@ -7805,12 +7517,13 @@ pub fn run(
                         let (ww, wh, _, _) = crate::window::get_window_size();
                         let win_w = ww as f64;
                         let win_h = wh as f64;
-                        let status_h_sc = style.font_height + style.padding_y * 2.0;
-                        let tab_h_sc = if !single_file_mode && !docs.is_empty() {
-                            style.font_height + style.padding_y * 3.0
-                        } else {
-                            0.0
-                        };
+                        let status_h_sc = status_bar_height(&style, focus_mode.is_some());
+                        let tab_h_sc = tab_bar_height(
+                            &style,
+                            single_file_mode,
+                            focus_mode.is_some(),
+                            docs.len(),
+                        );
                         let terminal_h_sc = (win_h * 0.3)
                             .min(win_h - tab_h_sc - status_h_sc - 50.0)
                             .max(80.0);
@@ -7908,9 +7621,11 @@ pub fn run(
                                     && *x < dvr.x + dvr.w
                                     && *y >= dvr.y
                                     && *y < dvr.y + dvr.h;
-                                let large_read_only =
-                                    crate::editor::open_doc::doc_policy(doc).read_only;
-                                if in_editor && !large_read_only {
+                                let edit_block = crate::editor::open_doc::edit_block_reason(
+                                    doc,
+                                    config.read_only,
+                                );
+                                if in_editor && edit_block.is_none() {
                                     let line_h = style.code_font_height * 1.2;
                                     let gutter_w = dv.gutter_width;
                                     let text_x_start =
@@ -7945,11 +7660,8 @@ pub fn run(
                                         insert_text_at_caret(b, &text);
                                         Ok(())
                                     });
-                                } else if in_editor {
-                                    info_message = Some((
-                                        "Large file is read-only by configuration".to_string(),
-                                        Instant::now(),
-                                    ));
+                                } else if in_editor && let Some(reason) = edit_block {
+                                    info_message = Some((reason.to_string(), Instant::now()));
                                 }
                             }
                         }
@@ -8240,12 +7952,13 @@ pub fn run(
                     if terminal_sb_dragging && subsystems.has_terminal() && terminal.visible {
                         let (_, wh, _, _) = crate::window::get_window_size();
                         let win_h = wh as f64;
-                        let status_h_sm = style.font_height + style.padding_y * 2.0;
-                        let tab_h_sm = if !single_file_mode && !docs.is_empty() {
-                            style.font_height + style.padding_y * 3.0
-                        } else {
-                            0.0
-                        };
+                        let status_h_sm = status_bar_height(&style, focus_mode.is_some());
+                        let tab_h_sm = tab_bar_height(
+                            &style,
+                            single_file_mode,
+                            focus_mode.is_some(),
+                            docs.len(),
+                        );
                         let terminal_h_sm = (win_h * 0.3)
                             .min(win_h - tab_h_sm - status_h_sm - 50.0)
                             .max(80.0);
@@ -8289,12 +8002,13 @@ pub fn run(
                         use crate::editor::view::DrawContext as _;
                         let (_, wh, _, _) = crate::window::get_window_size();
                         let win_h = wh as f64;
-                        let status_h_m = style.font_height + style.padding_y * 2.0;
-                        let tab_h_m = if !single_file_mode && !docs.is_empty() {
-                            style.font_height + style.padding_y * 3.0
-                        } else {
-                            0.0
-                        };
+                        let status_h_m = status_bar_height(&style, focus_mode.is_some());
+                        let tab_h_m = tab_bar_height(
+                            &style,
+                            single_file_mode,
+                            focus_mode.is_some(),
+                            docs.len(),
+                        );
                         let terminal_h_m = (win_h * 0.3)
                             .min(win_h - tab_h_m - status_h_m - 50.0)
                             .max(80.0);
@@ -8615,8 +8329,13 @@ pub fn run(
                         {
                             if !doc.preview.has_selection() {
                                 doc.preview.clear_selection();
-                                if let Some(href) = href {
-                                    crate::editor::markdown_preview::open_url(&href);
+                                if let Some(href) = href
+                                    && !crate::editor::desktop::open_url(&href)
+                                {
+                                    info_message = Some((
+                                        format!("Only web and mail links open: {href}"),
+                                        Instant::now(),
+                                    ));
                                 }
                             }
                         }
@@ -8646,12 +8365,13 @@ pub fn run(
                     let over_terminal = subsystems.has_terminal() && terminal.visible && {
                         let (_, wh, _, _) = crate::window::get_window_size();
                         let win_h = wh as f64;
-                        let status_h_c = style.font_height + style.padding_y * 2.0;
-                        let tab_h_c = if !single_file_mode && !docs.is_empty() {
-                            style.font_height + style.padding_y * 3.0
-                        } else {
-                            0.0
-                        };
+                        let status_h_c = status_bar_height(&style, focus_mode.is_some());
+                        let tab_h_c = tab_bar_height(
+                            &style,
+                            single_file_mode,
+                            focus_mode.is_some(),
+                            docs.len(),
+                        );
                         let terminal_h_c = (win_h * 0.3)
                             .min(win_h - tab_h_c - status_h_c - 50.0)
                             .max(80.0);
@@ -10272,18 +9992,14 @@ pub fn run(
             let (w, h, _, _) = crate::window::get_window_size();
             let width = w as f64;
             let height = h as f64;
-            let status_h = style.font_height + style.padding_y * 2.0;
+            let status_h = status_bar_height(&style, focus_mode.is_some());
             let sidebar_w = if subsystems.has_sidebar() && sidebar_visible {
                 sidebar_width
             } else {
                 0.0
             };
 
-            let tab_h = if !single_file_mode && !docs.is_empty() {
-                style.font_height + style.padding_y * 3.0
-            } else {
-                0.0
-            };
+            let tab_h = tab_bar_height(&style, single_file_mode, focus_mode.is_some(), docs.len());
             let terminal_h = if subsystems.has_terminal() && terminal.visible {
                 (height * 0.3)
                     .min(height - tab_h - status_h - 50.0)
@@ -10292,7 +10008,7 @@ pub fn run(
                 0.0
             };
             let minimap_w = if minimap_visible { 120.0 } else { 0.0 };
-            let breadcrumb_h = if docs.get(active_tab).is_some() {
+            let breadcrumb_h = if docs.get(active_tab).is_some() && focus_mode.is_none() {
                 style.font_height + style.padding_y * 0.5
             } else {
                 0.0
@@ -10570,14 +10286,18 @@ pub fn run(
                     .map(|d| d.name.as_str())
                     .unwrap_or(app_name);
                 let title_dirty = active_doc_for_title.is_some_and(doc_is_modified);
-                let title_key = if title_dirty {
-                    format!("*{title}")
-                } else {
-                    title.to_string()
-                };
+                let title_read_only = config.read_only
+                    || active_doc_for_title.is_some_and(|doc| {
+                        crate::editor::open_doc::edit_block_reason(doc, false).is_some()
+                    });
+                let title_key = format!("{title_dirty}{title_read_only}{title}");
                 if window_title != title_key {
-                    let display =
-                        crate::editor::doc_view::format_window_title(title, app_name, title_dirty);
+                    let display = crate::editor::doc_view::format_window_title(
+                        title,
+                        app_name,
+                        title_dirty,
+                        title_read_only,
+                    );
                     crate::window::set_window_title(&display);
                     window_title = title_key;
                 }
@@ -10681,7 +10401,15 @@ pub fn run(
                         right_parts.push("modified".to_string());
                     }
                     right_parts.push(mode.to_string());
-                    let right_text = right_parts.join(sep);
+                    let mut right_text = right_parts.join(sep);
+                    if crate::editor::open_doc::edit_block_reason(doc, config.read_only).is_some() {
+                        status_view.right_items.push(StatusItem {
+                            text: "Read Only".to_string(),
+                            color: Some(style.accent.to_array()),
+                            command: None,
+                        });
+                        right_text.insert_str(0, sep.trim_start());
+                    }
                     status_view.right_items.push(StatusItem {
                         text: right_text,
                         color: Some(style.dim.to_array()),
@@ -10772,7 +10500,7 @@ pub fn run(
                 let mut tab_overlay_btn_w: f64 = 0.0;
 
                 // Draw tab bar (hidden in single-file mode).
-                let _tab_bar_h = if !single_file_mode && !docs.is_empty() {
+                let _tab_bar_h = if tab_h > 0.0 {
                     let tbh = style.font_height + style.padding_y * 3.0;
                     let accent_h = 3.0;
                     use crate::editor::view::DrawContext as _;
@@ -10996,7 +10724,9 @@ pub fn run(
                 };
 
                 // Draw breadcrumb strip above the document area.
-                if let Some(doc) = docs.get(active_tab) {
+                if let Some(doc) = docs.get(active_tab)
+                    && breadcrumb_h > 0.0
+                {
                     crate::editor::doc_view::draw_breadcrumb(
                         &mut draw_ctx,
                         &doc.path,
@@ -12462,7 +12192,9 @@ pub fn run(
                     }
                 }
 
-                status_view.draw_native(&mut draw_ctx, &style);
+                if focus_mode.is_none() {
+                    status_view.draw_native(&mut draw_ctx, &style);
+                }
 
                 // Draw find bar (and optionally replace bar) at the top of the editor,
                 // just below the tab and breadcrumb bars, so transient UX is consistent.
@@ -14209,39 +13941,20 @@ pub fn run(
     // reopens the same note. The global "session/files" path below is
     // not used by note-anvil because notes-mode never keeps multiple
     // tabs and a per-folder key keeps switching `NOTE_ANVIL_DIR` clean.
-    if subsystems.has_notes_mode() && !project_root.is_empty() {
+    if subsystems.has_notes_mode() && !project_root.is_empty() && !config.read_only {
         save_project_session(userdir_path, &project_root, &docs, active_tab);
     }
 
     // Session save: persist open files, active tab, and project root via storage.
-    // Save session state (Lite-Anvil only -- Nano-Anvil has no session).
-    if !single_file_mode {
-        let mut open_files = Vec::new();
-        let mut unsaved_content = Vec::new();
-        for doc in &docs {
-            if doc.path.is_empty() {
-                open_files.push("__untitled__".to_string());
-                let content = doc
-                    .view
-                    .buffer_id
-                    .and_then(|id| buffer::with_buffer(id, |b| Ok(b.lines.join(""))).ok())
-                    .unwrap_or_default();
-                unsaved_content.push(content);
-            } else {
-                open_files.push(doc.path.clone());
-                unsaved_content.push(String::new());
-            }
-        }
+    // Save session state (Lite-Anvil only -- Nano-Anvil has no session). A
+    // read-only launch views files without replacing the working session.
+    if !single_file_mode && !config.read_only {
         let project_root_meaningful = !project_root.is_empty()
             && project_root != "."
             && std::path::Path::new(&project_root).is_dir();
-        if !open_files.is_empty() || project_root_meaningful {
-            let session = crate::editor::open_doc::SessionData {
-                files: open_files,
-                active: active_tab,
-                active_project: project_root.clone(),
-                unsaved_content,
-            };
+        if !docs.is_empty() || project_root_meaningful {
+            let session =
+                crate::editor::open_doc::SessionData::capture(&docs, active_tab, &project_root);
             if let Ok(json) = serde_json::to_string_pretty(&session) {
                 if let Err(e) = storage::save_text(userdir_path, "session", "files", &json) {
                     eprintln!("Failed to save session: {e}");
@@ -14267,7 +13980,12 @@ pub fn run(
     // Shut down every LSP transport (kill + reap, closing writer threads).
     lsp::clear_all_transports();
 
-    false
+    if restart {
+        let session_restores =
+            !single_file_mode && !subsystems.has_notes_mode() && !config.read_only;
+        relaunch(&restart_args(_args, session_restores));
+    }
+    Ok(())
 }
 
 #[cfg(not(feature = "sdl"))]
@@ -14277,11 +13995,96 @@ pub fn run(
     _datadir: &str,
     _userdir: &str,
     _subsystems: crate::editor::subsystems::EditorSubsystems,
-) -> bool {
-    false
+) -> anyhow::Result<()> {
+    Ok(())
+}
+
+/// Arguments a restarted editor relaunches with, from the process's own
+/// `args`. When the saved session restores the open documents, file and
+/// folder paths are dropped so the session, unsaved edits included, is what
+/// reopens; flags such as `--read-only` carry over either way.
+fn restart_args(args: &[String], session_restores: bool) -> Vec<String> {
+    args.iter()
+        .skip(1)
+        .filter(|arg| !session_restores || arg.starts_with('-'))
+        .cloned()
+        .collect()
+}
+
+/// Start a fresh copy of this executable with `args`. This process exits
+/// right after, so the child is adopted and reaped by the system.
+#[cfg(feature = "sdl")]
+fn relaunch(args: &[String]) {
+    let started =
+        std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(args).spawn());
+    if let Err(e) = started {
+        eprintln!("Failed to restart: {e}");
+    }
 }
 
 sdl_only! {
+/// Most recently closed files remembered for `doc:reopen-closed-tab`.
+const CLOSED_TABS_REMEMBERED: usize = 25;
+
+/// Close the tab at `index`: stop watching its file and remember it for
+/// reopening. `active_tab` stays on the same document when another tab
+/// closes, and moves to the tab that takes the closed one's place (or the
+/// new last tab) when the active tab closes.
+fn close_tab(
+    docs: &mut Vec<crate::editor::open_doc::OpenDoc>,
+    index: usize,
+    active_tab: &mut usize,
+    autoreload: &mut AutoreloadState,
+    closed_tabs: &mut Vec<String>,
+) {
+    let doc = docs.remove(index);
+    autoreload.unwatch(&doc.path);
+    if !doc.path.is_empty() {
+        closed_tabs.retain(|p| p != &doc.path);
+        closed_tabs.push(doc.path.clone());
+        if closed_tabs.len() > CLOSED_TABS_REMEMBERED {
+            closed_tabs.remove(0);
+        }
+    }
+    if index < *active_tab {
+        *active_tab -= 1;
+    }
+    *active_tab = (*active_tab).min(docs.len().saturating_sub(1));
+}
+
+/// Height of the tab bar, which single-file mode, an empty editor, and focus
+/// mode hide.
+fn tab_bar_height(
+    style: &StyleContext,
+    single_file_mode: bool,
+    focus_mode: bool,
+    doc_count: usize,
+) -> f64 {
+    if single_file_mode || focus_mode || doc_count == 0 {
+        0.0
+    } else {
+        style.font_height + style.padding_y * 3.0
+    }
+}
+
+/// Height of the status bar, which focus mode hides.
+fn status_bar_height(style: &StyleContext, focus_mode: bool) -> f64 {
+    if focus_mode {
+        0.0
+    } else {
+        style.font_height + style.padding_y * 2.0
+    }
+}
+
+/// Panel visibility saved on entering focus mode, restored on leaving it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FocusRestore {
+    sidebar_visible: bool,
+    minimap_visible: bool,
+    terminal_visible: bool,
+    terminal_focused: bool,
+}
+
 fn point_in_rect(rect: crate::editor::types::Rect, x: f64, y: f64) -> bool {
     x >= rect.x && x <= rect.x + rect.w && y >= rect.y && y <= rect.y + rect.h
 }
@@ -14573,6 +14376,43 @@ fn doc_anchor(dv: &DocView) -> (usize, usize) {
             .ok()
         })
         .unwrap_or((1, 1))
+}
+
+/// Replace every match in `matches` (ascending, non-overlapping, as
+/// `compute_find_matches` answers them) with `replacement` as one undo step.
+/// Matches are rewritten last to first so each earlier position stays valid.
+/// Empty matches are skipped, as a single replace skips them. Returns how
+/// many matches were replaced.
+fn replace_matches(
+    dv: &mut DocView,
+    matches: &[(usize, usize, usize, usize)],
+    replacement: &str,
+) -> usize {
+    let Some(buf_id) = dv.buffer_id else { return 0 };
+    let targets: Vec<_> = matches
+        .iter()
+        .copied()
+        .filter(|&(line, col, end_line, end_col)| (line, col) != (end_line, end_col))
+        .collect();
+    let Some(&(first_line, first_col, _, _)) = targets.first() else {
+        return 0;
+    };
+    buffer::with_buffer_mut(buf_id, |b| {
+        buffer::push_undo(b);
+        for &(line, col, end_line, end_col) in targets.iter().rev() {
+            b.selections = vec![line, col, end_line, end_col];
+            buffer::delete_selection(b);
+            let (line, col) = (b.selections[0], b.selections[1]);
+            if let Some(text) = b.lines.get_mut(line - 1) {
+                let byte_pos = char_to_byte(text, col - 1);
+                text.insert_str(byte_pos, replacement);
+            }
+        }
+        let caret = first_col + replacement.chars().count();
+        b.selections = vec![first_line, caret, first_line, caret];
+        Ok(targets.len())
+    })
+    .unwrap_or(0)
 }
 
 /// Replace the current selection (match) with replacement text. Caller must
@@ -15280,6 +15120,10 @@ fn handle_doc_command(
             }
             return;
         }
+        "find-replace:select-add-next" => {
+            select_add_next_occurrence(dv, line_h);
+            return;
+        }
         _ => {}
     }
 
@@ -15329,6 +15173,20 @@ fn handle_doc_command(
                     buffer::add_cursor(b, new_line, last_col.min(max_col));
                 }
                 return Ok(());
+            }
+            "doc:select-word" => {
+                select_words_at_cursors(b);
+                return Ok(());
+            }
+            "doc:select-lines" => {
+                select_whole_lines(b);
+                return Ok(());
+            }
+            "doc:move-to-previous-block-start" => {
+                (line, col) = previous_block_start(&b.lines, line);
+            }
+            "doc:move-to-next-block-end" => {
+                (line, col) = next_block_end(&b.lines, line);
             }
             "doc:select-all" => {
                 b.selections[0] = 1;
@@ -16181,16 +16039,154 @@ fn handle_doc_command(
 /// Scroll view so the cursor line is visible.
 fn scroll_to_cursor(dv: &mut DocView) {
     let Some(buf_id) = dv.buffer_id else { return };
-    let _ = buffer::with_buffer(buf_id, |b| {
-        let cursor_line = *b.selections.get(2).unwrap_or(&1);
-        let line_h = 20.0;
-        let cursor_y = (cursor_line as f64 - 1.0) * line_h;
-        let view_h = dv.rect().h;
-        if cursor_y < dv.target_scroll_y || cursor_y + line_h > dv.target_scroll_y + view_h {
-            dv.target_scroll_y = (cursor_y - view_h / 2.0).max(0.0);
+    let Ok(cursor_line) = buffer::with_buffer(buf_id, |b| Ok(*b.selections.get(2).unwrap_or(&1)))
+    else {
+        return;
+    };
+    let line_h = crate::editor::style_ctx::current_style().code_font_height * 1.2;
+    scroll_line_into_view(dv, cursor_line, line_h);
+}
+
+/// Center `line` in the view when it is outside the visible rows.
+fn scroll_line_into_view(dv: &mut DocView, line: usize, line_h: f64) {
+    let line_y = (line as f64 - 1.0) * line_h;
+    let view_h = dv.rect().h;
+    if line_y < dv.target_scroll_y || line_y + line_h > dv.target_scroll_y + view_h {
+        dv.target_scroll_y = (line_y - view_h / 2.0).max(0.0);
+    }
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Column range `[start, end)` (1-based) of the word touching `col` on `line`:
+/// the word under the caret, or the one ending right before it.
+fn word_bounds_at(line: &str, col: usize) -> Option<(usize, usize)> {
+    let chars: Vec<char> = line.trim_end_matches('\n').chars().collect();
+    let at = col.saturating_sub(1).min(chars.len());
+    let seed = if chars.get(at).copied().is_some_and(is_word_char) {
+        at
+    } else if at > 0 && is_word_char(chars[at - 1]) {
+        at - 1
+    } else {
+        return None;
+    };
+    let start = (0..=seed)
+        .rev()
+        .take_while(|&i| is_word_char(chars[i]))
+        .last()
+        .unwrap_or(seed);
+    let end = (seed..chars.len())
+        .take_while(|&i| is_word_char(chars[i]))
+        .last()
+        .unwrap_or(seed);
+    Some((start + 1, end + 2))
+}
+
+/// Select the word at every caret when no cursor holds a selection. Returns
+/// whether it ran; a document with any selection is left as it is, so Ctrl+D
+/// can run this after `find-replace:select-add-next` without undoing it.
+fn select_words_at_cursors(b: &mut buffer::BufferState) -> bool {
+    if b.selections.chunks_exact(4).any(|s| (s[0], s[1]) != (s[2], s[3])) {
+        return false;
+    }
+    let lines = &b.lines;
+    for sel in b.selections.chunks_exact_mut(4) {
+        let line = sel[2];
+        if let Some((start, end)) = lines.get(line - 1).and_then(|l| word_bounds_at(l, sel[3])) {
+            sel.copy_from_slice(&[line, start, line, end]);
         }
+    }
+    true
+}
+
+/// Extend every selection to whole lines, ending at the start of the line
+/// after its last line (or the end of the document), so repeating the
+/// command grows the selection one line at a time.
+fn select_whole_lines(b: &mut buffer::BufferState) {
+    let line_count = b.lines.len();
+    let last_line_end = char_count(b.lines[line_count - 1].trim_end_matches('\n')) + 1;
+    for sel in b.selections.chunks_exact_mut(4) {
+        let (first, _, last, _) = buffer::sort_positions(sel[0], sel[1], sel[2], sel[3]);
+        let (end_line, end_col) = if last < line_count {
+            (last + 1, 1)
+        } else {
+            (line_count, last_line_end)
+        };
+        sel.copy_from_slice(&[first, 1, end_line, end_col]);
+    }
+}
+
+fn is_blank(line: &str) -> bool {
+    line.trim().is_empty()
+}
+
+/// Start of the nearest block above `line`: the first line after a blank line,
+/// at its first non-blank column, or the start of the document.
+fn previous_block_start(lines: &[String], line: usize) -> (usize, usize) {
+    (2..line)
+        .rev()
+        .find(|&l| is_blank(&lines[l - 2]) && !is_blank(&lines[l - 1]))
+        .map(|l| {
+            let text = &lines[l - 1];
+            let indent = text.chars().take_while(|c| c.is_whitespace()).count();
+            (l, indent + 1)
+        })
+        .unwrap_or((1, 1))
+}
+
+/// End of the block at or below `line`: the blank line that follows it, or
+/// the end of the document.
+fn next_block_end(lines: &[String], line: usize) -> (usize, usize) {
+    let line_end = |l: usize| char_count(lines[l - 1].trim_end_matches('\n')) + 1;
+    (line..lines.len())
+        .find(|&l| !is_blank(&lines[l - 1]) && is_blank(&lines[l]))
+        .map(|l| (l + 1, line_end(l + 1)))
+        .unwrap_or_else(|| (lines.len(), line_end(lines.len())))
+}
+
+/// Ctrl+D: with no selection, select the word at each caret; otherwise add a
+/// cursor selecting the next occurrence of the newest selection's text after
+/// it, wrapping past the end of the document and skipping occurrences that
+/// are already selected.
+fn select_add_next_occurrence(dv: &mut DocView, line_h: f64) {
+    let Some(buf_id) = dv.buffer_id else { return };
+    let newest = buffer::with_buffer_mut(buf_id, |b| {
+        if select_words_at_cursors(b) {
+            return Ok(None);
+        }
+        let selected: Vec<(usize, usize, usize, usize)> = b
+            .selections
+            .chunks_exact(4)
+            .map(|s| buffer::sort_positions(s[0], s[1], s[2], s[3]))
+            .collect();
+        let Some(&(l1, c1, l2, c2)) = selected.last() else {
+            return Ok(None);
+        };
+        Ok(Some((buffer::range_text(&b.lines, l1, c1, l2, c2), (l2, c2), selected)))
+    });
+    let Ok(Some((needle, after, selected))) = newest else {
+        return;
+    };
+    if needle.is_empty() {
+        return;
+    }
+    let matches = compute_find_matches(dv, &needle, false, false, false);
+    let (later, earlier): (Vec<_>, Vec<_>) =
+        matches.into_iter().partition(|m| (m.0, m.1) >= after);
+    let Some((l1, c1, l2, c2)) = later
+        .into_iter()
+        .chain(earlier)
+        .find(|m| !selected.contains(m))
+    else {
+        return;
+    };
+    let _ = buffer::with_buffer_mut(buf_id, |b| {
+        b.selections.extend([l1, c1, l2, c2]);
         Ok(())
     });
+    scroll_line_into_view(dv, l2, line_h);
 }
 
 /// Apply a loaded theme palette to a StyleContext.
@@ -17035,5 +17031,176 @@ mod paste_insert_tests {
         insert_text_at_caret(&mut b, "bye");
         assert_eq!(b.lines, vec!["bye\n".to_string()]);
         assert_eq!(b.selections, vec![1, 4, 1, 4]);
+    }
+}
+
+#[cfg(all(test, feature = "sdl"))]
+mod editing_command_tests {
+    use super::{
+        DocView, buffer, next_block_end, previous_block_start, replace_matches, restart_args,
+        select_add_next_occurrence, select_whole_lines, select_words_at_cursors, word_bounds_at,
+    };
+
+    fn lines(text: &[&str]) -> Vec<String> {
+        text.iter().map(|l| format!("{l}\n")).collect()
+    }
+
+    fn view_over(text: &[&str], selections: Vec<usize>) -> DocView {
+        let mut state = buffer::default_buffer_state();
+        state.lines = lines(text);
+        state.selections = selections;
+        let mut dv = DocView::new();
+        dv.buffer_id = Some(buffer::insert_buffer(state));
+        dv
+    }
+
+    fn buffer_of(dv: &DocView) -> (Vec<String>, Vec<usize>) {
+        buffer::with_buffer(dv.buffer_id.unwrap(), |b| {
+            Ok((b.lines.clone(), b.selections.clone()))
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn word_bounds_at_covers_the_word_under_or_just_before_the_caret() {
+        assert_eq!(word_bounds_at("let foo_bar = 1\n", 6), Some((5, 12)));
+        assert_eq!(word_bounds_at("let foo_bar = 1\n", 12), Some((5, 12)));
+        assert_eq!(word_bounds_at("let foo_bar = 1\n", 1), Some((1, 4)));
+        assert_eq!(word_bounds_at("a = (b)\n", 3), None);
+    }
+
+    #[test]
+    fn select_word_leaves_existing_selections_alone() {
+        let mut b = buffer::default_buffer_state();
+        b.lines = lines(&["alpha beta"]);
+        b.selections = vec![1, 8, 1, 8];
+        assert!(select_words_at_cursors(&mut b));
+        assert_eq!(b.selections, vec![1, 7, 1, 11]);
+        assert!(!select_words_at_cursors(&mut b));
+        assert_eq!(b.selections, vec![1, 7, 1, 11]);
+    }
+
+    #[test]
+    fn select_lines_grows_one_line_per_repeat_and_stops_at_the_end() {
+        let mut b = buffer::default_buffer_state();
+        b.lines = lines(&["one", "two", "three"]);
+        b.selections = vec![1, 2, 1, 2];
+        select_whole_lines(&mut b);
+        assert_eq!(b.selections, vec![1, 1, 2, 1]);
+        select_whole_lines(&mut b);
+        assert_eq!(b.selections, vec![1, 1, 3, 1]);
+        select_whole_lines(&mut b);
+        assert_eq!(b.selections, vec![1, 1, 3, 6]);
+    }
+
+    #[test]
+    fn block_movement_stops_at_blank_line_boundaries() {
+        let text = lines(&["a", "b", "", "  c", "d", "", "e"]);
+        assert_eq!(previous_block_start(&text, 5), (4, 3));
+        assert_eq!(previous_block_start(&text, 4), (1, 1));
+        assert_eq!(next_block_end(&text, 1), (3, 1));
+        assert_eq!(next_block_end(&text, 3), (6, 1));
+        assert_eq!(next_block_end(&text, 7), (7, 2));
+    }
+
+    #[test]
+    fn replace_matches_rewrites_each_match_once_as_one_undo_step() {
+        let mut dv = view_over(&["foo foo", "x foo"], vec![1, 1, 1, 1]);
+        let matches = super::compute_find_matches(&dv, "foo", false, false, false);
+        assert_eq!(replace_matches(&mut dv, &matches, "foofoo"), 3);
+        let (text, _) = buffer_of(&dv);
+        assert_eq!(text, lines(&["foofoo foofoo", "x foofoo"]));
+        buffer::with_buffer_mut(dv.buffer_id.unwrap(), |b| {
+            buffer::undo(b);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(buffer_of(&dv).0, lines(&["foo foo", "x foo"]));
+    }
+
+    #[test]
+    fn replace_matches_handles_matches_that_span_lines() {
+        let mut dv = view_over(&["ab", "cab", "c"], vec![1, 1, 1, 1]);
+        let matches = super::compute_find_matches(&dv, "b\\nc", true, false, false);
+        assert_eq!(replace_matches(&mut dv, &matches, "-"), 2);
+        assert_eq!(buffer_of(&dv).0, lines(&["a-a-"]));
+    }
+
+    #[test]
+    fn select_add_next_selects_the_word_then_adds_later_occurrences_and_wraps() {
+        let mut dv = view_over(&["foo bar foo", "foo"], vec![1, 10, 1, 10]);
+        select_add_next_occurrence(&mut dv, 20.0);
+        assert_eq!(buffer_of(&dv).1, vec![1, 9, 1, 12]);
+        select_add_next_occurrence(&mut dv, 20.0);
+        assert_eq!(buffer_of(&dv).1, vec![1, 9, 1, 12, 2, 1, 2, 4]);
+        select_add_next_occurrence(&mut dv, 20.0);
+        assert_eq!(buffer_of(&dv).1, vec![1, 9, 1, 12, 2, 1, 2, 4, 1, 1, 1, 4]);
+        select_add_next_occurrence(&mut dv, 20.0);
+        assert_eq!(buffer_of(&dv).1.len(), 12);
+    }
+
+    #[test]
+    fn restart_drops_paths_only_when_the_session_restores_them() {
+        let args: Vec<String> = ["lite-anvil", "--read-only", "src/main.rs", "-v"]
+            .iter()
+            .map(|a| a.to_string())
+            .collect();
+        assert_eq!(restart_args(&args, true), vec!["--read-only", "-v"]);
+        assert_eq!(
+            restart_args(&args, false),
+            vec!["--read-only", "src/main.rs", "-v"]
+        );
+    }
+
+    #[test]
+    fn closing_a_tab_keeps_the_active_document_and_remembers_the_file() {
+        use crate::editor::open_doc::OpenDoc;
+        let mut docs: Vec<OpenDoc> = (0..4)
+            .map(|_| OpenDoc::untitled(buffer::insert_buffer(buffer::default_buffer_state()), 1, 0))
+            .collect();
+        let ids: Vec<_> = docs.iter().map(|d| d.view.buffer_id).collect();
+        docs[0].path = "/tmp/a.txt".to_string();
+        let mut autoreload = super::AutoreloadState::new();
+        let mut closed = Vec::new();
+        let mut active = 2;
+        super::close_tab(&mut docs, 0, &mut active, &mut autoreload, &mut closed);
+        assert_eq!(docs[active].view.buffer_id, ids[2]);
+        assert_eq!(closed, vec!["/tmp/a.txt".to_string()]);
+        super::close_tab(&mut docs, active, &mut active, &mut autoreload, &mut closed);
+        assert_eq!(docs[active].view.buffer_id, ids[3]);
+        super::close_tab(&mut docs, active, &mut active, &mut autoreload, &mut closed);
+        assert_eq!(docs[active].view.buffer_id, ids[1]);
+    }
+
+    #[test]
+    fn every_default_binding_has_a_handler() {
+        let dispatch = include_str!("commands_dispatch.rs");
+        let main_loop = include_str!("main_loop.rs");
+        let start = main_loop.find("\nfn handle_doc_command(").unwrap();
+        let end = main_loop.find("\nfn scroll_to_cursor(").unwrap();
+        let doc_commands = &main_loop[start..end];
+        let keymap = crate::editor::keymap::NativeKeymap::with_defaults();
+        let mut unhandled = Vec::new();
+        for (_, commands) in keymap.iter_bindings() {
+            for cmd in commands {
+                // These namespaces are routed by key name to the focused widget.
+                if ["command:", "context-menu:", "dialog:"]
+                    .iter()
+                    .any(|ns| cmd.starts_with(ns))
+                {
+                    continue;
+                }
+                let quoted = format!("\"{cmd}\"");
+                if !dispatch.contains(&quoted) && !doc_commands.contains(&quoted) {
+                    unhandled.push(cmd.clone());
+                }
+            }
+        }
+        unhandled.sort();
+        unhandled.dedup();
+        assert!(
+            unhandled.is_empty(),
+            "bound but never handled: {unhandled:?}"
+        );
     }
 }

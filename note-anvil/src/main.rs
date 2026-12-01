@@ -31,9 +31,17 @@ fn run(args: &[String]) -> anyhow::Result<()> {
         &runtime.data_dir_str(),
     );
     config.verbose = verbose;
+    config.read_only = args.iter().any(|a| a == "--read-only");
 
     let notes_folder = resolve_notes_folder(args);
-    std::fs::create_dir_all(&notes_folder).ok();
+    if !config.read_only
+        && let Err(e) = std::fs::create_dir_all(&notes_folder)
+    {
+        eprintln!(
+            "Could not create notes folder {}: {e}",
+            notes_folder.display()
+        );
+    }
 
     let subsystems = EditorSubsystems::notes(notes_folder.to_string_lossy().to_string());
 
@@ -41,7 +49,7 @@ fn run(args: &[String]) -> anyhow::Result<()> {
     // it from `subsystems.notes_folder()` and opens it as the project
     // root automatically when notes-mode is set. Forwarding the user's
     // own args lets `--verbose` and similar still apply.
-    anvil_core::editor::main_loop::run(
+    let result = anvil_core::editor::main_loop::run(
         config,
         args,
         &runtime.data_dir_str(),
@@ -51,7 +59,7 @@ fn run(args: &[String]) -> anyhow::Result<()> {
 
     anvil_core::window::shutdown();
 
-    Ok(())
+    result
 }
 
 /// Resolve the notes folder, with precedence:

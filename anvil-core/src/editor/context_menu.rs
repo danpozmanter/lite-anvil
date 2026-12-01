@@ -11,6 +11,28 @@ pub struct MenuItem {
     pub separator: bool,
 }
 
+impl MenuItem {
+    /// An entry labelled `text` that runs `command`.
+    pub fn action(text: impl Into<String>, command: impl Into<String>) -> MenuItem {
+        MenuItem {
+            text: text.into(),
+            info: None,
+            command: Some(command.into()),
+            separator: false,
+        }
+    }
+
+    /// A divider row between groups of entries.
+    pub fn separator() -> MenuItem {
+        MenuItem {
+            text: String::new(),
+            info: None,
+            command: None,
+            separator: true,
+        }
+    }
+}
+
 /// Native context menu state.
 #[derive(Debug)]
 pub struct ContextMenu {

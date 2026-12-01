@@ -1453,6 +1453,26 @@ mod tests {
         );
         buffer::remove_buffer(buf_id);
     }
+
+    #[test]
+    fn window_title_tags_read_only_documents_and_the_empty_editor() {
+        assert_eq!(
+            super::format_window_title("a.rs", "Lite Anvil", false, false),
+            "a.rs - Lite Anvil"
+        );
+        assert_eq!(
+            super::format_window_title("a.rs", "Lite Anvil", false, true),
+            "a.rs [Read Only] - Lite Anvil"
+        );
+        assert_eq!(
+            super::format_window_title("a.rs", "Lite Anvil", true, true),
+            "* a.rs [Read Only] - Lite Anvil"
+        );
+        assert_eq!(
+            super::format_window_title("", "Nano Anvil", false, true),
+            "Nano Anvil [Read Only]"
+        );
+    }
 }
 
 // ── Syntax color lookup and render-line builder ─────────────────────────
@@ -2437,14 +2457,21 @@ pub(crate) fn draw_breadcrumb(
 
 /// Format the window title from the active document's `name`. Empty name
 /// collapses to just `app_name`; anything else becomes `"name - app_name"`.
-/// A dirty (unsaved) document gets a leading `*` marker so the OS window
-/// title and taskbar both surface unsaved state at a glance.
-pub(crate) fn format_window_title(doc_name: &str, app_name: &str, dirty: bool) -> String {
+/// A dirty (unsaved) document gets a leading `*` marker and a read-only one a
+/// `[Read Only]` tag, so the OS window title and taskbar surface both states
+/// even while focus mode hides the status bar.
+pub(crate) fn format_window_title(
+    doc_name: &str,
+    app_name: &str,
+    dirty: bool,
+    read_only: bool,
+) -> String {
+    let tag = if read_only { " [Read Only]" } else { "" };
     if doc_name.is_empty() {
-        app_name.to_string()
+        format!("{app_name}{tag}")
     } else if dirty {
-        format!("* {doc_name} - {app_name}")
+        format!("* {doc_name}{tag} - {app_name}")
     } else {
-        format!("{doc_name} - {app_name}")
+        format!("{doc_name}{tag} - {app_name}")
     }
 }

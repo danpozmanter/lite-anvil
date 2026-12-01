@@ -28,7 +28,8 @@ description: Keyboard shortcuts, LSP language server setup, configuration, and s
 | `Alt+Z` | Toggle line wrapping |
 | `Ctrl+Shift+H` | Toggle whitespace rendering |
 | `Ctrl+Shift+P` | Cycle theme |
-| `F11` | Toggle fullscreen |
+| `F11` / `Alt+Enter` | Toggle fullscreen |
+| `Ctrl+Alt+R` | Restart (reopens the session, unsaved edits included) |
 | `Ctrl+`` ` / `F5` | Toggle terminal |
 | `Ctrl+Shift+T` | New terminal |
 
@@ -48,6 +49,8 @@ description: Keyboard shortcuts, LSP language server setup, configuration, and s
 | `Ctrl+Shift+[` | Fold code block |
 | `Ctrl+Shift+]` | Unfold code block |
 | `Ctrl+Shift+\` | Unfold all |
+| `Ctrl+[` / `Ctrl+]` | Previous block start / next block end |
+| `Ctrl+Shift+B` | Jump to matching bracket |
 
 ### Find & Replace
 
@@ -62,6 +65,7 @@ description: Keyboard shortcuts, LSP language server setup, configuration, and s
 | `Alt+I` | Toggle case-insensitive (inside find bar) |
 | `Alt+S` | Toggle find-in-selection (inside find bar) |
 | `Ctrl+Enter` | Replace current match and find next |
+| `Ctrl+Shift+Enter` / `Alt+A` | Replace all matches (one undo step) |
 | `Ctrl+Shift+F` | Find in files (project search) |
 | `Alt+Shift+F` | Replace in files (project replace) |
 
@@ -74,6 +78,7 @@ description: Keyboard shortcuts, LSP language server setup, configuration, and s
 | `Shift+F12` | Find references |
 | `Ctrl+Shift+F12` | Go to type definition |
 | `Ctrl+K` | Hover |
+| `Ctrl+Shift+I` | Format document |
 
 ### Bookmarks
 
@@ -103,6 +108,8 @@ Additional commands available from the palette:
 - `Sort Lines`, `Upper Case`, `Lower Case`
 - `Open User Settings`
 - `Toggle Minimap`, `Toggle Line Wrapping`, `Toggle Whitespace`
+- `Toggle Focus Mode` -- hide the sidebar, minimap, terminal, tab bar, breadcrumbs, and status bar to leave only the document; run it again or press `Esc` to bring them back as they were
+- `Open Containing Folder` -- show the active file in the system file manager; also on the editor, tab, and sidebar right-click menus
 - `Toggle Hidden Files` -- show/hide dotfiles in the sidebar
 - `Check For Updates` -- query GitHub for a newer release
 - `View Metadata` -- show the active file's size, modification time, permissions, and owner; also on the editor's right-click menu
@@ -119,12 +126,13 @@ File icons in the sidebar are color-coded by extension (e.g. Rust files in red, 
 
 Right-click a file or folder in the sidebar:
 
-- **Open** -- open the file
+- **New** -- create a file in the selected folder (or the file's folder)
+- **Rename** / **Delete** -- file operations (files only)
 - **Copy Path** -- copy absolute path to clipboard
 - **Copy Relative Path** -- copy project-relative path
-- **Refresh** -- rescan the project tree
-- **Rename** / **Delete** -- file operations
-- **New File** / **New Folder** -- create in the selected directory
+- **Open Containing Folder** -- show the entry in the system file manager
+
+In read-only mode the menu offers only the path entries.
 
 ## LSP Support
 
@@ -261,7 +269,7 @@ Custom keybindings can be added under `[keybindings]`:
 ```toml
 [keybindings]
 "ctrl+shift+l" = "doc:select-lines"
-"alt+shift+f" = "lsp:format-document"
+"ctrl+alt+f" = "doc:format"
 ```
 
 ### Command line options
@@ -271,7 +279,10 @@ lite-anvil [file...]          Open files
 lite-anvil file.rs:42         Open file at line 42
 lite-anvil -v                 Verbose mode (log LSP errors to stderr)
 lite-anvil --verbose          Same as -v
+lite-anvil --read-only [file...]  Read-only mode
 ```
+
+`--read-only` opens the editor for viewing: documents refuse edits, and saving, creating, renaming, and deleting files, replace in files, and Git pull / push / commit / stash are disabled. The window title is tagged `[Read Only]` and the status bar shows `Read Only` in the accent color; the session is left as it was, so a read-only launch does not replace the files your normal session reopens. `nano-anvil` and `note-anvil` take the same flag.
 
 The `:N` line-number suffix also works in the file picker (`Ctrl+O`).
 

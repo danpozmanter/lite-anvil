@@ -9,6 +9,10 @@ use std::path::Path;
 pub struct NativeConfig {
     #[serde(skip)]
     pub verbose: bool,
+    /// Session-wide read-only mode from `--read-only`: documents refuse edits,
+    /// and the editor saves, creates, renames, and deletes no files.
+    #[serde(skip)]
+    pub read_only: bool,
     /// Why the user's `config.toml` could not be read, when it exists but
     /// failed to load. Carried so the editor can tell the user their
     /// settings are not in effect instead of quietly running on defaults.
@@ -427,6 +431,7 @@ impl NativeConfig {
         };
         Self {
             verbose: false,
+            read_only: false,
             load_error: None,
             fps: 60,
             max_log_items: 800,

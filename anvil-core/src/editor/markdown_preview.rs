@@ -1858,24 +1858,6 @@ pub fn selected_text(
     sink.picked
 }
 
-/// Open a URL in the OS default browser.
-pub fn open_url(href: &str) {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open").arg(href).spawn();
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", href])
-            .spawn();
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(href).spawn();
-    }
-}
-
 /// Locate the `[ ]` / `[x]` marker for a task list item starting at
 /// `source_start` in the source text. Returns `(line_1based, col_1based,
 /// new_char)` so the caller can do a single-character replace.
