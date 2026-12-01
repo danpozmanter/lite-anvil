@@ -210,6 +210,72 @@ pub(crate) fn hard_limit_mb() -> u32 {
     LARGE_FILE.with(|cfg| cfg.borrow().hard_limit_mb)
 }
 
+/// Indentation a document takes when its own content does not settle it: the
+/// language's canonical width when its syntax declares one, otherwise the
+/// configured `indent_size` and `tab_type`.
+#[derive(Debug, Clone)]
+struct IndentDefaults {
+    hard_tabs: bool,
+    size: usize,
+    languages: Vec<crate::editor::syntax::SyntaxEntry>,
+}
+
+impl Default for IndentDefaults {
+    fn default() -> Self {
+        Self {
+            hard_tabs: false,
+            size: 2,
+            languages: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static INDENT_DEFAULTS: std::cell::RefCell<IndentDefaults> =
+        std::cell::RefCell::new(IndentDefaults::default());
+}
+
+/// Install the configured indentation and the per-language widths for this
+/// editor thread, before any document opens.
+pub(crate) fn set_indent_defaults(
+    config: &crate::editor::config::NativeConfig,
+    languages: &[crate::editor::syntax::SyntaxEntry],
+) {
+    INDENT_DEFAULTS.with(|slot| {
+        *slot.borrow_mut() = IndentDefaults {
+            hard_tabs: config.tab_type == crate::editor::config::TabType::Hard,
+            size: (config.indent_size as usize).max(1),
+            languages: languages.to_vec(),
+        }
+    });
+}
+
+/// Indent style (`"soft"` or `"hard"`) and width for a document at `path`
+/// holding `lines`: what the content uses, else the language's width, else
+/// the configured defaults.
+pub(crate) fn resolve_indent(path: &str, lines: &[String]) -> (&'static str, usize) {
+    INDENT_DEFAULTS.with(|slot| {
+        let defaults = slot.borrow();
+        let filename = Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(path);
+        let size = if filename.is_empty() {
+            None
+        } else {
+            crate::editor::syntax::match_syntax_entry(filename, &defaults.languages)
+                .and_then(|entry| entry.indent_size)
+        }
+        .unwrap_or(defaults.size);
+        match picker::detect_indent(lines, 100) {
+            Some(picker::DetectedIndent::Tabs) => ("hard", size),
+            Some(picker::DetectedIndent::Spaces(width)) => ("soft", width),
+            None if defaults.hard_tabs => ("hard", size),
+            None => ("soft", size),
+        }
+    })
+}
+
 /// Every size-derived performance decision for one document, resolved in one
 /// place from [`crate::editor::config::LargeFileConfig`] and the document's
 /// byte count.
@@ -539,11 +605,10 @@ fn open_file_into_with_tab_limit(
         return false;
     }
     let initial_change_id = buf_state.change_id;
-    let (indent_type, indent_size, _score) = picker::detect_indent(&buf_state.lines, 100, 2);
+    let (indent_type, indent_size) = resolve_indent(path, &buf_state.lines);
     let buf_id = buffer::insert_buffer(buf_state);
     let mut dv = DocView::new();
     dv.buffer_id = Some(buf_id);
-    dv.indent_size = indent_size;
     let name = std::path::Path::new(path)
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -577,6 +642,55 @@ fn open_file_into_with_tab_limit(
         canonical_cache: Default::default(),
     });
     true
+}
+
+impl OpenDoc {
+    /// An untitled document over `buf_id`, its indent resolved from whatever
+    /// the buffer already holds.
+    pub(crate) fn untitled(buf_id: u64, saved_change_id: i64, saved_signature: u32) -> Self {
+        let (indent_type, indent_size) =
+            buffer::with_buffer(buf_id, |b| Ok(resolve_indent("", &b.lines)))
+                .unwrap_or_else(|_| resolve_indent("", &[]));
+        let mut view = DocView::new();
+        view.buffer_id = Some(buf_id);
+        Self {
+            view,
+            path: String::new(),
+            name: "untitled".to_string(),
+            saved_change_id,
+            saved_signature,
+            indent_type: indent_type.to_string(),
+            indent_size,
+            git_changes: HashMap::new(),
+            cached_render: std::sync::Arc::new(Vec::new()),
+            cached_change_id: -1,
+            cached_scroll_y: -1.0,
+            cached_hint_count: 0,
+            cached_rect_w: -1.0,
+            cached_rect_h: -1.0,
+            dirty_cache: std::cell::Cell::new(None),
+            token_cache: std::cell::RefCell::new(TokenCache::default()),
+            preview: MarkdownPreviewState::default(),
+            canonical_cache: Default::default(),
+        }
+    }
+
+    /// Point the document at `path` (after a save-as or rename), refreshing its
+    /// tab name and, since the language may change with the name, its indent.
+    pub(crate) fn set_path(&mut self, path: &str) {
+        self.path = path.to_string();
+        self.name = Path::new(path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.to_string());
+        if let Some(buf_id) = self.view.buffer_id {
+            let (indent_type, indent_size) =
+                buffer::with_buffer(buf_id, |b| Ok(resolve_indent(path, &b.lines)))
+                    .unwrap_or_else(|_| resolve_indent(path, &[]));
+            self.indent_type = indent_type.to_string();
+            self.indent_size = indent_size;
+        }
+    }
 }
 
 /// Open a file and add it to the docs list. `use_git` controls whether
@@ -676,28 +790,11 @@ pub(crate) fn restore_project_session(
                     });
                 }
             }
-            let mut dv = DocView::new();
-            dv.buffer_id = Some(buf_id);
-            docs.push(OpenDoc {
-                view: dv,
-                path: String::new(),
-                name: "untitled".to_string(),
-                saved_change_id: 1,
-                saved_signature: buffer::content_signature(&["\n".to_string()]),
-                indent_type: "soft".to_string(),
-                indent_size: 2,
-                git_changes: HashMap::new(),
-                cached_render: std::sync::Arc::new(Vec::new()),
-                cached_change_id: -1,
-                cached_scroll_y: -1.0,
-                cached_hint_count: 0,
-                cached_rect_w: -1.0,
-                cached_rect_h: -1.0,
-                dirty_cache: std::cell::Cell::new(None),
-                token_cache: std::cell::RefCell::new(TokenCache::default()),
-                preview: MarkdownPreviewState::default(),
-                canonical_cache: Default::default(),
-            });
+            docs.push(OpenDoc::untitled(
+                buf_id,
+                1,
+                buffer::content_signature(&["\n".to_string()]),
+            ));
         } else if open_file_into(file, docs, use_git) {
             autoreload.watch(file);
         }
@@ -742,6 +839,64 @@ pub(crate) fn scroll_new_doc_to_line(docs: &mut [OpenDoc], line: usize, style_li
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn install_indent_defaults(indent_size: u32, hard: bool) {
+        let mut config = crate::editor::config::NativeConfig::default();
+        config.indent_size = indent_size;
+        config.tab_type = if hard {
+            crate::editor::config::TabType::Hard
+        } else {
+            crate::editor::config::TabType::Soft
+        };
+        let gossamer = crate::editor::syntax::SyntaxEntry {
+            name: "Gossamer".to_string(),
+            files: vec!["%.gos$".to_string()],
+            headers: Vec::new(),
+            comment: Some("//".to_string()),
+            block_comment: None,
+            indent_size: Some(4),
+            asset_path: String::new(),
+        };
+        set_indent_defaults(&config, &[gossamer]);
+    }
+
+    #[test]
+    fn resolve_indent_uses_language_width_when_content_is_flat() {
+        install_indent_defaults(2, false);
+        let flat = vec!["println(\"hello\")\n".to_string()];
+        assert_eq!(resolve_indent("/p/hello.gos", &flat), ("soft", 4));
+        assert_eq!(resolve_indent("/p/new.gos", &[]), ("soft", 4));
+    }
+
+    #[test]
+    fn resolve_indent_falls_back_to_configured_style() {
+        install_indent_defaults(3, true);
+        assert_eq!(resolve_indent("/p/notes.txt", &[]), ("hard", 3));
+        assert_eq!(resolve_indent("", &[]), ("hard", 3));
+    }
+
+    #[test]
+    fn resolve_indent_prefers_the_content() {
+        install_indent_defaults(2, false);
+        let two = vec![
+            "fn main() {\n".to_string(),
+            "  a()\n".to_string(),
+            "  b()\n".to_string(),
+            "}\n".to_string(),
+        ];
+        assert_eq!(resolve_indent("/p/main.gos", &two), ("soft", 2));
+    }
+
+    #[test]
+    fn set_path_resolves_indent_for_the_new_language() {
+        install_indent_defaults(2, false);
+        let buf_id = buffer::insert_buffer(buffer::default_buffer_state());
+        let mut doc = OpenDoc::untitled(buf_id, 1, 0);
+        assert_eq!((doc.indent_type.as_str(), doc.indent_size), ("soft", 2));
+        doc.set_path("/p/main.gos");
+        assert_eq!(doc.name, "main.gos");
+        assert_eq!((doc.indent_type.as_str(), doc.indent_size), ("soft", 4));
+    }
 
     fn large_file_config(soft_limit_mb: u32) -> crate::editor::config::LargeFileConfig {
         crate::editor::config::LargeFileConfig {

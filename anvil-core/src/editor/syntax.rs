@@ -439,6 +439,9 @@ pub struct SyntaxEntry {
     pub headers: Vec<String>,
     pub comment: Option<String>,
     pub block_comment: Option<(String, String)>,
+    /// Indent width the language's canonical style mandates, used when a
+    /// document's own indentation does not settle it.
+    pub indent_size: Option<usize>,
     /// Path to the JSON asset for deferred full loading.
     pub asset_path: String,
 }
@@ -454,7 +457,7 @@ impl SyntaxEntry {
 /// Build a lightweight index of syntax definitions without parsing pattern rules.
 ///
 /// Resolves only the metadata fields (name, files, headers, comment,
-/// block_comment) from the graph, skipping the expensive patterns and symbols.
+/// block_comment, indent_size) from the graph, skipping the expensive patterns and symbols.
 pub fn load_syntax_index(datadir: &str) -> Vec<SyntaxEntry> {
     let syntax_dir = std::path::Path::new(datadir).join("assets").join("syntax");
     let entries = match std::fs::read_dir(&syntax_dir) {
@@ -464,7 +467,14 @@ pub fn load_syntax_index(datadir: &str) -> Vec<SyntaxEntry> {
     let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
     paths.sort();
 
-    let metadata_keys: &[&str] = &["name", "files", "headers", "comment", "block_comment"];
+    let metadata_keys: &[&str] = &[
+        "name",
+        "files",
+        "headers",
+        "comment",
+        "block_comment",
+        "indent_size",
+    ];
 
     let mut index = Vec::new();
     for path in paths {
@@ -546,6 +556,12 @@ pub fn load_syntax_index(datadir: &str) -> Vec<SyntaxEntry> {
                 }
             });
 
+        let indent_size = meta
+            .get("indent_size")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n > 0);
+
         let asset_path = path.to_string_lossy().to_string();
 
         index.push(SyntaxEntry {
@@ -554,6 +570,7 @@ pub fn load_syntax_index(datadir: &str) -> Vec<SyntaxEntry> {
             headers,
             comment,
             block_comment,
+            indent_size,
             asset_path,
         });
     }
@@ -879,6 +896,21 @@ mod tests {
         assert!(!rust.files.is_empty());
         assert!(rust.comment.is_some());
         assert!(!rust.asset_path.is_empty());
+    }
+
+    #[test]
+    fn load_syntax_index_reads_language_indent_size() {
+        let entries = load_syntax_index(&data_dir());
+        let indent_of = |name: &str| {
+            entries
+                .iter()
+                .find(|e| e.name == name)
+                .and_then(|e| e.indent_size)
+        };
+        assert_eq!(indent_of("Gossamer"), Some(4));
+        assert_eq!(indent_of("Rust"), Some(4));
+        assert_eq!(indent_of("Python"), Some(4));
+        assert_eq!(indent_of("Lua"), None);
     }
 
     #[test]

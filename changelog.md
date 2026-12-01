@@ -1,5 +1,12 @@
 # Change Log
 
+## [2.17.1] - 2026-12-01 - Language-aware indentation fixes.
+
+* Gossamer, Rust, and Python files indent with 4 spaces when the file's own indentation does not settle the width: new files, files of top-level statements, and files with a single indented line no longer fall back to 2.
+* The `indent_size` and `tab_type` settings now take effect as the defaults for files in other languages and for untitled documents.
+* Saving an untitled document under a name, or renaming a file, picks up the new language's indentation.
+* Indent guides use the document's detected indent width (untitled documents drew them at 4 while indenting at 2), follow the rendered width of tabs, and continue through blank lines inside a block.
+
 ## [2.17.0] - 2026-10-29 - Lighter macOS window.
 
 * macOS: the window shows its frames through IOSurfaces on a Core Animation layer instead of SDL's Metal renderer, so the window keeps two or three copies of its pixels instead of four or five, and a hidden or minimized window releases its frame entirely. Set `LITE_ANVIL_SDL_SURFACE=1` to use SDL's window surface instead.

@@ -715,6 +715,11 @@ pub fn run(
     SINGLE_FILE_MODE.with(|c| c.set(single_file_mode));
     MAX_OPEN_TABS.with(|c| c.set(config.max_tabs.max(1) as usize));
     crate::editor::open_doc::set_large_file_config(&config.large_file);
+    // Syntax highlighting: load lightweight index for file matching, defer
+    // full definition parsing to first use per extension. Documents resolve
+    // their default indent against it, so it loads before any document opens.
+    let syntax_index = crate::editor::syntax::load_syntax_index(datadir);
+    crate::editor::open_doc::set_indent_defaults(&config, &syntax_index);
     if single_file_mode {
         crate::renderer::font::set_glyph_cache_limit(1024);
         crate::renderer::font::set_skip_prewarm(true);
@@ -967,31 +972,11 @@ pub fn run(
                                 });
                             }
                         }
-                        let mut dv = DocView::new();
-                        dv.buffer_id = Some(buf_id);
-                        docs.push(OpenDoc {
-                            view: dv,
-                            path: String::new(),
-                            name: "untitled".to_string(),
-                            saved_change_id: 1,
-                            saved_signature: buffer::content_signature(&["\n".to_string()]),
-                            indent_type: "soft".to_string(),
-                            indent_size: 2,
-                            git_changes: std::collections::HashMap::new(),
-                            cached_render: std::sync::Arc::new(Vec::new()),
-                            cached_change_id: -1,
-                            cached_scroll_y: -1.0,
-                            cached_hint_count: 0,
-                            cached_rect_w: -1.0,
-                            cached_rect_h: -1.0,
-                            dirty_cache: std::cell::Cell::new(None),
-                            canonical_cache: Default::default(),
-                            token_cache: std::cell::RefCell::new(
-                                crate::editor::open_doc::TokenCache::default(),
-                            ),
-                            preview: crate::editor::markdown_preview::MarkdownPreviewState::default(
-                            ),
-                        });
+                        docs.push(OpenDoc::untitled(
+                            buf_id,
+                            1,
+                            buffer::content_signature(&["\n".to_string()]),
+                        ));
                     } else {
                         open_file_into(file, &mut docs, use_git());
                     }
@@ -1009,28 +994,7 @@ pub fn run(
         let buf_state = buffer::default_buffer_state();
         let initial_change_id = buf_state.change_id;
         let buf_id = buffer::insert_buffer(buf_state);
-        let mut dv = DocView::new();
-        dv.buffer_id = Some(buf_id);
-        docs.push(OpenDoc {
-            view: dv,
-            path: String::new(),
-            name: "untitled".to_string(),
-            saved_change_id: initial_change_id,
-            saved_signature: 0,
-            indent_type: "soft".to_string(),
-            indent_size: 4,
-            git_changes: std::collections::HashMap::new(),
-            cached_render: std::sync::Arc::new(Vec::new()),
-            cached_change_id: -1,
-            cached_scroll_y: -1.0,
-            cached_hint_count: 0,
-            cached_rect_w: -1.0,
-            cached_rect_h: -1.0,
-            dirty_cache: std::cell::Cell::new(None),
-            token_cache: std::cell::RefCell::new(crate::editor::open_doc::TokenCache::default()),
-            preview: crate::editor::markdown_preview::MarkdownPreviewState::default(),
-            canonical_cache: Default::default(),
-        });
+        docs.push(OpenDoc::untitled(buf_id, initial_change_id, 0));
     }
 
     // Sidebar state.
@@ -2023,9 +1987,6 @@ pub fn run(
         autoreload.watch(&doc.path);
     }
 
-    // Syntax highlighting: load lightweight index for file matching, defer
-    // full definition parsing to first use per extension.
-    let syntax_index = crate::editor::syntax::load_syntax_index(datadir);
     let mut compiled_syntax_cache: HashMap<String, Option<CompiledSyntax>> = HashMap::new();
     // MRU ordering for `compiled_syntax_cache`: `compiled_syntax_mru[0]`
     // is the most recently used extension. Lets us cap the cache at
@@ -3424,11 +3385,7 @@ pub fn run(
                                                 if let Ok(id) = saved_id {
                                                     doc.saved_change_id = id;
                                                     doc.saved_signature = buffer::with_buffer(buf_id, |b| Ok(buffer::content_signature(&b.lines))).unwrap_or(0);
-                                                    doc.path = save_path.clone();
-                                                    doc.name = std::path::Path::new(&save_path)
-                                                        .file_name()
-                                                        .map(|n| n.to_string_lossy().to_string())
-                                                        .unwrap_or_else(|| save_path.clone());
+                                                    doc.set_path(&save_path);
                                                     doc.cached_change_id = -1;
                                                     doc.cached_render = std::sync::Arc::new(Vec::new());
                                                     autoreload.watch(&save_path);
@@ -3484,13 +3441,7 @@ pub fn run(
                                                     for d in docs.iter_mut() {
                                                         if d.path == src {
                                                             autoreload.unwatch(&src);
-                                                            d.path = dst.clone();
-                                                            d.name = std::path::Path::new(&dst)
-                                                                .file_name()
-                                                                .map(|n| {
-                                                                    n.to_string_lossy().to_string()
-                                                                })
-                                                                .unwrap_or_else(|| dst.clone());
+                                                            d.set_path(&dst);
                                                             autoreload.watch(&dst);
                                                         }
                                                     }
@@ -4446,11 +4397,7 @@ pub fn run(
                                                     Ok(buffer::content_signature(&b.lines))
                                                 })
                                                 .unwrap_or(0);
-                                            doc.path = save_path.clone();
-                                            doc.name = std::path::Path::new(&save_path)
-                                                .file_name()
-                                                .map(|n| n.to_string_lossy().to_string())
-                                                .unwrap_or_else(|| save_path.clone());
+                                            doc.set_path(&save_path);
                                             doc.cached_change_id = -1;
                                             doc.cached_render = std::sync::Arc::new(Vec::new());
                                             autoreload.watch(&save_path);
@@ -4582,11 +4529,7 @@ pub fn run(
                                                     Ok(buffer::content_signature(&b.lines))
                                                 })
                                                 .unwrap_or(0);
-                                            doc.path = save_path.clone();
-                                            doc.name = std::path::Path::new(&save_path)
-                                                .file_name()
-                                                .map(|n| n.to_string_lossy().to_string())
-                                                .unwrap_or_else(|| save_path.clone());
+                                            doc.set_path(&save_path);
                                             doc.cached_change_id = -1;
                                             doc.cached_render = std::sync::Arc::new(Vec::new());
                                             autoreload.watch(&save_path);
@@ -4677,11 +4620,7 @@ pub fn run(
                                                 })
                                                 .unwrap_or(0);
                                             if is_save_as {
-                                                doc.path = save_path.clone();
-                                                doc.name = std::path::Path::new(&save_path)
-                                                    .file_name()
-                                                    .map(|n| n.to_string_lossy().to_string())
-                                                    .unwrap_or_else(|| save_path.clone());
+                                                doc.set_path(&save_path);
                                                 doc.cached_change_id = -1;
                                                 doc.cached_render = std::sync::Arc::new(Vec::new());
                                             }
@@ -8839,13 +8778,12 @@ pub fn run(
                 let mut j = load_job.take().unwrap();
                 match j.handle.take().unwrap().join() {
                     Ok(Ok(state)) => {
-                        let (indent_type, indent_size, _score) =
-                            crate::editor::picker::detect_indent(&state.lines, 100, 2);
+                        let (indent_type, indent_size) =
+                            crate::editor::open_doc::resolve_indent(&j.path, &state.lines);
                         let initial_change_id = state.change_id;
                         let buf_id = buffer::insert_buffer(state);
                         let mut dv = DocView::new();
                         dv.buffer_id = Some(buf_id);
-                        dv.indent_size = indent_size;
                         let saved_sig = buffer::with_buffer(buf_id, |b| {
                             Ok(buffer::content_signature(&b.lines))
                         })
@@ -11736,6 +11674,7 @@ pub fn run(
                             &mut draw_ctx,
                             &style,
                             &render_lines,
+                            doc.indent_size,
                             &sel,
                             cursor_line,
                             cursor_col,

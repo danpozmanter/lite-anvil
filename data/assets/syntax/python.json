@@ -5,6 +5,7 @@
   "1": {
   "kind": "object",
   "values": {
+  "indent_size": 4,
   "block_comment": {
   "$ref": "3"
 },

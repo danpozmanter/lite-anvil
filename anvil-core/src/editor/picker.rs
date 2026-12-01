@@ -260,13 +260,16 @@ pub fn count_empty_end_lines(lines: &[String]) -> usize {
     count
 }
 
-/// Detect indentation style and size from document lines.
-/// Returns (type, size, score) where type is "soft" or "hard".
-pub fn detect_indent(
-    lines: &[String],
-    max_lines: usize,
-    default_indent: usize,
-) -> (&'static str, usize, usize) {
+/// Indentation a document's content settles on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetectedIndent {
+    Tabs,
+    Spaces(usize),
+}
+
+/// Detect the indentation style of the first `max_lines` non-blank lines, or
+/// `None` when they carry too little indentation to decide.
+pub fn detect_indent(lines: &[String], max_lines: usize) -> Option<DetectedIndent> {
     use std::collections::HashMap;
     let mut counts: HashMap<usize, usize> = HashMap::new();
     let mut tabs = 0usize;
@@ -323,12 +326,12 @@ pub fn detect_indent(
         }
     }
     if tabs > best_score {
-        return ("hard", default_indent, tabs);
+        Some(DetectedIndent::Tabs)
+    } else if best_score > 0 {
+        Some(DetectedIndent::Spaces(best_size))
+    } else {
+        None
     }
-    if best_score == 0 {
-        return ("soft", default_indent, 0);
-    }
-    ("soft", best_size, best_score)
 }
 
 /// Check if a file should trigger editor auto-restart on save.
@@ -406,10 +409,7 @@ mod tests {
     #[test]
     fn indent_detection_prefers_tabs() {
         let lines = vec!["\tfoo\n".into(), "\tbar\n".into(), "  baz\n".into()];
-        let (kind, size, score) = detect_indent(&lines, 150, 2);
-        assert_eq!(kind, "hard");
-        assert_eq!(size, 2);
-        assert_eq!(score, 2);
+        assert_eq!(detect_indent(&lines, 150), Some(DetectedIndent::Tabs));
     }
 
     #[test]
@@ -421,9 +421,7 @@ mod tests {
             "    print(a)\n".into(),
             "    print(a)\n".into(),
         ];
-        let (kind, size, _score) = detect_indent(&lines, 150, 2);
-        assert_eq!(kind, "soft");
-        assert_eq!(size, 4);
+        assert_eq!(detect_indent(&lines, 150), Some(DetectedIndent::Spaces(4)));
     }
 
     #[test]
@@ -433,9 +431,7 @@ mod tests {
             "  return 1\n".into(),
             "  return 2\n".into(),
         ];
-        let (kind, size, _score) = detect_indent(&lines, 150, 4);
-        assert_eq!(kind, "soft");
-        assert_eq!(size, 2);
+        assert_eq!(detect_indent(&lines, 150), Some(DetectedIndent::Spaces(2)));
     }
 
     #[test]
@@ -446,9 +442,7 @@ mod tests {
             "        return 1\n".into(),
             "    return 0\n".into(),
         ];
-        let (kind, size, _score) = detect_indent(&lines, 150, 2);
-        assert_eq!(kind, "soft");
-        assert_eq!(size, 4);
+        assert_eq!(detect_indent(&lines, 150), Some(DetectedIndent::Spaces(4)));
     }
 
     #[test]
@@ -467,9 +461,15 @@ mod tests {
         }
         lines.push("                   help=\"x\"\n".into());
         lines.push("                   metavar=\"y\"\n".into());
-        let (kind, size, _score) = detect_indent(&lines, 150, 2);
-        assert_eq!(kind, "soft");
-        assert_eq!(size, 4);
+        assert_eq!(detect_indent(&lines, 150), Some(DetectedIndent::Spaces(4)));
+    }
+
+    #[test]
+    fn indent_detection_undecided_without_repeated_indentation() {
+        let flat = vec!["println(\"hi\")\n".into(), "\n".into()];
+        assert_eq!(detect_indent(&flat, 150), None);
+        let single = vec!["fn main() {\n".into(), "    run()\n".into(), "}\n".into()];
+        assert_eq!(detect_indent(&single, 150), None);
     }
 
     #[test]

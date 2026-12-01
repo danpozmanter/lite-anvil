@@ -302,30 +302,7 @@ match cmd.as_str() {
         }
     } else {
         let buf_id = buffer::insert_buffer(buffer::default_buffer_state());
-        let mut dv = DocView::new();
-        dv.buffer_id = Some(buf_id);
-        docs.push(OpenDoc {
-            view: dv,
-            path: String::new(),
-            name: "untitled".to_string(),
-            saved_change_id: 1,
-            saved_signature: buffer::content_signature(&["\n".to_string()]),
-            indent_type: "soft".to_string(),
-            indent_size: 2,
-            git_changes: std::collections::HashMap::new(),
-            cached_render: std::sync::Arc::new(Vec::new()),
-            cached_change_id: -1,
-            cached_scroll_y: -1.0,
-            cached_hint_count: 0,
-            cached_rect_w: -1.0,
-            cached_rect_h: -1.0,
-            dirty_cache: std::cell::Cell::new(None),
-            token_cache: std::cell::RefCell::new(
-                crate::editor::open_doc::TokenCache::default(),
-            ),
-            preview: crate::editor::markdown_preview::MarkdownPreviewState::default(),
-            canonical_cache: Default::default(),
-        });
+        docs.push(OpenDoc::untitled(buf_id, 1, buffer::content_signature(&["\n".to_string()])));
         active_tab = docs.len() - 1;
     }
 }

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use crate::editor::buffer;
 use crate::editor::event::{EditorEvent, EventResult};
 #[cfg(feature = "sdl")]
@@ -26,7 +28,6 @@ pub struct DocView {
     /// each frame from the active draw context. Used for horizontal scroll math
     /// in command handlers that don't have direct draw-context access.
     pub code_char_w: f64,
-    pub indent_size: usize,
     /// Fold ranges: Vec of (start_line, end_line) where lines start+1..=end are hidden.
     pub folds: Vec<(usize, usize)>,
     /// Whether to render whitespace markers (dots for spaces, arrows for tabs).
@@ -54,7 +55,6 @@ impl DocView {
             last_line_count: 0,
             gutter_width: 0.0,
             code_char_w: 0.0,
-            indent_size: 4,
             folds: Vec::new(),
             show_whitespace: false,
             bookmarks: Vec::new(),
@@ -66,6 +66,37 @@ impl DocView {
 impl Default for DocView {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl DocView {
+    /// Indent guide offsets for the blank lines among `lines`, keyed by line number.
+    fn blank_line_guides(
+        &self,
+        lines: &[RenderLine],
+        indent_size: usize,
+        space_w: f64,
+        tab_w: f64,
+    ) -> HashMap<usize, Vec<f64>> {
+        let first = lines.iter().map(|l| l.line_number).min();
+        let last = lines.iter().map(|l| l.line_number).max();
+        let (Some(buf_id), Some(first), Some(last)) = (self.buffer_id, first, last) else {
+            return HashMap::new();
+        };
+        buffer::with_buffer(buf_id, |b| {
+            let last = last.min(b.lines.len());
+            if first == 0 || first > last {
+                return Ok(HashMap::new());
+            }
+            Ok(blank_line_guides_in(
+                &b.lines,
+                first..=last,
+                indent_size,
+                space_w,
+                tab_w,
+            ))
+        })
+        .unwrap_or_default()
     }
 }
 
@@ -176,6 +207,93 @@ struct WidthKey {
     font_height: u64,
 }
 
+/// Leading spaces and tabs of a rendered line.
+fn leading_whitespace(text: &str) -> &str {
+    &text[..text.len() - text.trim_start_matches([' ', '\t']).len()]
+}
+
+/// Pixel offsets of the indent guides for a line led by `leading`: one at the
+/// start of each completed run of `indent_size` spaces and one per tab, with
+/// tabs snapping to the next tab stop as the text renderer draws them.
+fn indent_guide_offsets(leading: &str, indent_size: usize, space_w: f64, tab_w: f64) -> Vec<f64> {
+    let indent_size = indent_size.max(1);
+    let mut offsets = Vec::new();
+    let mut x = 0.0_f64;
+    let mut run_start = 0.0;
+    let mut run = 0usize;
+    for ch in leading.chars() {
+        if ch == '\t' {
+            offsets.push(if run > 0 { run_start } else { x });
+            run = 0;
+            let r = if tab_w > 0.0 {
+                x.rem_euclid(tab_w)
+            } else {
+                0.0
+            };
+            x += if r == 0.0 { tab_w } else { tab_w - r };
+        } else {
+            if run == 0 {
+                run_start = x;
+            }
+            run += 1;
+            x += space_w;
+            if run == indent_size {
+                offsets.push(run_start);
+                run = 0;
+            }
+        }
+    }
+    offsets
+}
+
+/// Guide offsets for each blank line among `lines`, taken from the shallower
+/// of the nearest non-blank lines above and below it, so a block's guides run
+/// unbroken through the blank lines inside it and stop where the block ends.
+fn blank_line_guides_in(
+    buffer_lines: &[String],
+    visible: std::ops::RangeInclusive<usize>,
+    indent_size: usize,
+    space_w: f64,
+    tab_w: f64,
+) -> HashMap<usize, Vec<f64>> {
+    let is_blank = |n: usize| buffer_lines[n - 1].trim().is_empty();
+    let guides = |n: usize| {
+        indent_guide_offsets(
+            leading_whitespace(&buffer_lines[n - 1]),
+            indent_size,
+            space_w,
+            tab_w,
+        )
+    };
+    let (first, last) = (*visible.start(), *visible.end());
+    let mut above: Option<usize> = (1..first).rev().find(|&n| !is_blank(n));
+    let mut above_of: HashMap<usize, Option<usize>> = HashMap::new();
+    for n in first..=last {
+        if is_blank(n) {
+            above_of.insert(n, above);
+        } else {
+            above = Some(n);
+        }
+    }
+    let mut below: Option<usize> = (last + 1..=buffer_lines.len()).find(|&n| !is_blank(n));
+    let mut result = HashMap::new();
+    for n in (first..=last).rev() {
+        if !is_blank(n) {
+            below = Some(n);
+            continue;
+        }
+        let offsets = match (above_of.get(&n).copied().flatten(), below) {
+            (Some(a), Some(b)) => {
+                let (ga, gb) = (guides(a), guides(b));
+                if ga.len() <= gb.len() { ga } else { gb }
+            }
+            _ => Vec::new(),
+        };
+        result.insert(n, offsets);
+    }
+    result
+}
+
 /// Pixel advance of `ch` at running width `w`, reproducing the renderer's
 /// `group_text_width` exactly: tabs snap to the next tab stop from the row
 /// start, every other codepoint contributes its own glyph advance. `tab_w`
@@ -280,13 +398,14 @@ impl DocView {
 
     /// Draw a document natively. `lines` contains pre-tokenized lines for the
     /// visible range. `selections` contains all active selection ranges.
-    /// Draw a document natively.
+    /// `indent_size` is the document's indent width, which spaces the guides.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_native(
         &self,
         ctx: &mut dyn DrawContext,
         style: &crate::editor::style_ctx::StyleContext,
         lines: &[RenderLine],
+        indent_size: usize,
         selections: &[SelectionRange],
         cursor_line: usize,
         cursor_col: usize,
@@ -430,6 +549,11 @@ impl DocView {
         // content cannot bleed left into the gutter and overlap line numbers.
         ctx.set_clip_rect(text_x, self.rect.y, text_w, self.rect.h);
 
+        let guide_space_w = ctx.font_width(style.code_font, " ");
+        let guide_tab_w = ctx.font_width(style.code_font, "\t");
+        let blank_line_guides =
+            self.blank_line_guides(lines, indent_size, guide_space_w, guide_tab_w);
+
         // Pass 2: text-area content. Indent guides, selection highlights,
         // tokens, whitespace markers, the column-80 guide, and cursors all
         // use scroll_x and must be clipped to the text area. With wrap on,
@@ -451,25 +575,19 @@ impl DocView {
             // Indent guides: only on the first visual row of a line (leading
             // whitespace only appears there).
             if line.wrap_start_col == 0 {
-                let indent_size = self.indent_size.max(1);
-                let leading: usize = full_text
-                    .chars()
-                    .take_while(|c| c.is_ascii_whitespace() && *c != '\n')
-                    .map(|c| if c == '\t' { indent_size } else { 1 })
-                    .sum();
-                let levels = if leading > 0 && indent_size > 0 {
-                    leading / indent_size
-                } else {
-                    0
+                let offsets = match blank_line_guides.get(&line.line_number) {
+                    Some(offsets) => offsets.clone(),
+                    None => indent_guide_offsets(
+                        leading_whitespace(&full_text),
+                        indent_size,
+                        guide_space_w,
+                        guide_tab_w,
+                    ),
                 };
-                if levels > 0 {
-                    let space_w = ctx.font_width(style.code_font, " ");
-                    let step = space_w * indent_size as f64;
-                    let guide_color = style.guide_color();
-                    for g in 0..levels {
-                        let gx = text_x + style.padding_x - self.scroll_x + step * g as f64;
-                        ctx.draw_rect(gx, y, 1.0, line_h, guide_color);
-                    }
+                let guide_color = style.guide_color();
+                for offset in offsets {
+                    let gx = text_x + style.padding_x - self.scroll_x + offset;
+                    ctx.draw_rect(gx, y, 1.0, line_h, guide_color);
                 }
             }
 
@@ -825,6 +943,56 @@ impl View for DocView {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    fn lines_of(text: &[&str]) -> Vec<String> {
+        text.iter().map(|l| format!("{l}\n")).collect()
+    }
+
+    #[test]
+    fn indent_guides_mark_each_full_indent_level() {
+        assert_eq!(
+            indent_guide_offsets("        ", 4, 10.0, 20.0),
+            vec![0.0, 40.0]
+        );
+        assert_eq!(indent_guide_offsets("      ", 4, 10.0, 20.0), vec![0.0]);
+        assert_eq!(indent_guide_offsets("  ", 4, 10.0, 20.0), Vec::<f64>::new());
+    }
+
+    #[test]
+    fn indent_guides_follow_rendered_tab_stops() {
+        assert_eq!(indent_guide_offsets("\t\t", 4, 10.0, 20.0), vec![0.0, 20.0]);
+        assert_eq!(indent_guide_offsets(" \t", 4, 10.0, 20.0), vec![0.0]);
+    }
+
+    #[test]
+    fn blank_lines_inside_a_block_keep_its_guides() {
+        let buf = lines_of(&[
+            "fn main() {",
+            "    let a = 1",
+            "",
+            "    if a > 0 {",
+            "        run()",
+            "",
+            "        stop()",
+            "    }",
+            "}",
+            "",
+            "fn next() {}",
+        ]);
+        let guides = blank_line_guides_in(&buf, 1..=11, 4, 10.0, 20.0);
+        assert_eq!(guides[&3], vec![0.0]);
+        assert_eq!(guides[&6], vec![0.0, 40.0]);
+        assert_eq!(guides[&10], Vec::<f64>::new());
+        assert!(!guides.contains_key(&2));
+    }
+
+    #[test]
+    fn blank_line_guides_look_past_the_visible_range() {
+        let buf = lines_of(&["fn main() {", "    a()", "", "", "    b()", "}"]);
+        let guides = blank_line_guides_in(&buf, 3..=4, 4, 10.0, 20.0);
+        assert_eq!(guides[&3], vec![0.0]);
+        assert_eq!(guides[&4], vec![0.0]);
+    }
 
     struct TabDrawContext {
         tab_offsets: Vec<f64>,
