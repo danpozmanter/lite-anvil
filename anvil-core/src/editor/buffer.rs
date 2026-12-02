@@ -1580,6 +1580,180 @@ pub fn push_undo(state: &mut BufferState) {
     state.last_edit = None;
 }
 
+/// Where an old line went when the document was rewritten.
+#[derive(Clone, Copy)]
+enum LineFate {
+    /// The line lives on as this 0-based line of the new document.
+    Kept(usize),
+    /// The line was removed; text that followed it starts at this 0-based line.
+    Removed(usize),
+}
+
+/// A line's text with every whitespace character removed, which is what a
+/// formatter leaves alone.
+fn content_key(line: &str) -> String {
+    line.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// Whether a caret at 1-based `col` sits at the end of a line holding nothing
+/// but indentation, as on a fresh line before anything is typed on it.
+fn is_open_line(line: &str, col: usize) -> bool {
+    let content = line.trim_end_matches(['\n', '\r']);
+    !content.is_empty()
+        && content.chars().all(char::is_whitespace)
+        && col == content.chars().count() + 1
+}
+
+/// The 1-based column in `new` that follows the same non-whitespace characters
+/// as 1-based `col` follows in `old`, keeping any whitespace typed after them
+/// that `new` still has.
+fn follow_column(old: &str, col: usize, new: &str) -> usize {
+    let old = old.trim_end_matches(['\n', '\r']);
+    let new = new.trim_end_matches(['\n', '\r']);
+    let before: Vec<char> = old.chars().take(col.saturating_sub(1)).collect();
+    let tokens = before.iter().filter(|c| !c.is_whitespace()).count();
+    let new_chars: Vec<char> = new.chars().collect();
+    let new_indent = new_chars.iter().take_while(|c| c.is_whitespace()).count();
+    if tokens == 0 {
+        let old_indent = old.chars().take_while(|c| c.is_whitespace()).count();
+        let indent_col = if before.len() >= old_indent {
+            new_indent
+        } else {
+            before.len().min(new_indent)
+        };
+        return indent_col + 1;
+    }
+    let spaces_after = before
+        .iter()
+        .rev()
+        .take_while(|c| c.is_whitespace())
+        .count();
+    let mut seen = 0;
+    let mut at = new_chars.len();
+    for (i, c) in new_chars.iter().enumerate() {
+        if !c.is_whitespace() {
+            seen += 1;
+            if seen == tokens {
+                at = i + 1;
+                break;
+            }
+        }
+    }
+    let room = new_chars[at..]
+        .iter()
+        .take_while(|c| c.is_whitespace())
+        .count();
+    at + spaces_after.min(room) + 1
+}
+
+/// Rewrite the whole document as `new_lines` in one undoable edit, carrying
+/// every cursor and selection to the same place in the new text. Returns
+/// whether the document changed.
+///
+/// Lines are paired on their non-whitespace content, so a reformat that only
+/// re-indents or moves blank lines keeps each cursor after the same
+/// characters. With `keep_open_lines`, a line holding a caret and only the
+/// indentation before it keeps that indentation, so the caret stays where the
+/// next character will be typed.
+pub fn rewrite_following_cursors(
+    state: &mut BufferState,
+    mut new_lines: Vec<String>,
+    keep_open_lines: bool,
+) -> bool {
+    if new_lines.is_empty() {
+        new_lines.push(String::new());
+    }
+    let old = &state.lines;
+    let open: Vec<bool> = {
+        let mut open = vec![false; old.len()];
+        if keep_open_lines {
+            for sel in state.selections.chunks_exact(4) {
+                let (line, col) = (sel[2], sel[3]);
+                if sel[0] == line
+                    && sel[1] == col
+                    && let Some(text) = old.get(line.wrapping_sub(1))
+                    && is_open_line(text, col)
+                {
+                    open[line - 1] = true;
+                }
+            }
+        }
+        open
+    };
+    let old_keys: Vec<String> = old.iter().map(|l| content_key(l)).collect();
+    let new_keys: Vec<String> = new_lines.iter().map(|l| content_key(l)).collect();
+    let ops = similar::capture_diff_slices(similar::Algorithm::Myers, &old_keys, &new_keys);
+
+    let mut out: Vec<String> = Vec::with_capacity(new_lines.len());
+    let mut fate = vec![LineFate::Removed(0); old.len()];
+    for op in ops {
+        let (_, old_range, new_range) = op.as_tag_tuple();
+        let pairs = old_range.len().max(new_range.len());
+        for k in 0..pairs {
+            let o = (k < old_range.len()).then(|| old_range.start + k);
+            let n = new_lines
+                .get(new_range.start + k)
+                .filter(|_| k < new_range.len());
+            match (o, n) {
+                (Some(o), Some(n)) if open[o] && n.trim().is_empty() => {
+                    fate[o] = LineFate::Kept(out.len());
+                    out.push(old[o].clone());
+                }
+                (Some(o), Some(n)) if open[o] => {
+                    fate[o] = LineFate::Kept(out.len());
+                    out.push(old[o].clone());
+                    out.push(n.clone());
+                }
+                (Some(o), Some(n)) => {
+                    fate[o] = LineFate::Kept(out.len());
+                    out.push(n.clone());
+                }
+                (Some(o), None) if open[o] => {
+                    fate[o] = LineFate::Kept(out.len());
+                    out.push(old[o].clone());
+                }
+                (Some(o), None) => fate[o] = LineFate::Removed(out.len()),
+                (None, Some(n)) => out.push(n.clone()),
+                (None, None) => {}
+            }
+        }
+    }
+    if out == *old {
+        return false;
+    }
+
+    let place = |line: usize, col: usize| -> (usize, usize) {
+        let o = line.saturating_sub(1);
+        let Some(&line_fate) = fate.get(o) else {
+            return (out.len(), 1);
+        };
+        match line_fate {
+            LineFate::Kept(i) if out[i] == old[o] => (i + 1, col),
+            LineFate::Kept(i) => (i + 1, follow_column(&old[o], col, &out[i])),
+            LineFate::Removed(i) if i < out.len() => (i + 1, 1),
+            LineFate::Removed(_) => (out.len(), out[out.len() - 1].chars().count() + 1),
+        }
+    };
+    let selections: Vec<usize> = state
+        .selections
+        .chunks_exact(4)
+        .flat_map(|sel| {
+            let (l1, c1) = place(sel[0], sel[1]);
+            let (l2, c2) = place(sel[2], sel[3]);
+            [l1, c1, l2, c2]
+        })
+        .collect();
+    let first_changed = old.iter().zip(&out).take_while(|(a, b)| a == b).count() + 1;
+
+    push_undo(state);
+    state.lines = out;
+    state.selections = selections;
+    sanitize_selections(&state.lines, &mut state.selections);
+    state.total_bytes = state.lines.iter().map(|l| l.len() as u64).sum();
+    state.syntax_dirty_from = first_changed;
+    true
+}
+
 /// Replace lines `start..=end` (1-based, inclusive) with `replacement` under
 /// one undo group: one `push_undo`, one splice, one `change_id` bump. This is
 /// the shape multi-line commands must use so undo and LSP sync each see
@@ -2050,6 +2224,102 @@ pub enum BufferError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn doc(lines: &[&str], line: usize, col: usize) -> BufferState {
+        let mut state = default_buffer_state();
+        state.lines = lines.iter().map(|l| l.to_string()).collect();
+        state.selections = vec![line, col, line, col];
+        state
+    }
+
+    fn owned(lines: &[&str]) -> Vec<String> {
+        lines.iter().map(|l| l.to_string()).collect()
+    }
+
+    const OPEN_LINE_BLOCK: [&str; 5] = [
+        "fn main() {\n",
+        "    for c in p {\n",
+        "        \n",
+        "    }\n",
+        "}\n",
+    ];
+
+    #[test]
+    fn save_format_keeps_indentation_a_caret_waits_on() {
+        let mut state = doc(&OPEN_LINE_BLOCK, 3, 9);
+        let formatted = owned(&[
+            "fn main() {\n",
+            "    for c in p {\n",
+            "\n",
+            "    }\n",
+            "}\n",
+        ]);
+        assert!(!rewrite_following_cursors(&mut state, formatted, true));
+        assert_eq!(state.lines, owned(&OPEN_LINE_BLOCK));
+        assert_eq!(state.selections, vec![3, 9, 3, 9]);
+    }
+
+    #[test]
+    fn save_format_applies_other_changes_around_an_open_line() {
+        let mut state = doc(&["fn main() {\n", "  let x=1\n", "    \n", "}\n"], 3, 5);
+        let formatted = owned(&["fn main() {\n", "    let x = 1\n", "\n", "}\n"]);
+        assert!(rewrite_following_cursors(&mut state, formatted, true));
+        assert_eq!(
+            state.lines,
+            owned(&["fn main() {\n", "    let x = 1\n", "    \n", "}\n"])
+        );
+        assert_eq!(state.selections, vec![3, 5, 3, 5]);
+    }
+
+    #[test]
+    fn explicit_format_strips_an_open_line() {
+        let mut state = doc(&OPEN_LINE_BLOCK, 3, 9);
+        let formatted = owned(&[
+            "fn main() {\n",
+            "    for c in p {\n",
+            "\n",
+            "    }\n",
+            "}\n",
+        ]);
+        assert!(rewrite_following_cursors(&mut state, formatted, false));
+        assert_eq!(state.lines[2], "\n");
+        assert_eq!(state.selections, vec![3, 1, 3, 1]);
+    }
+
+    #[test]
+    fn rewrite_keeps_caret_on_its_line_when_lines_above_are_removed() {
+        let mut state = doc(&["a\n", "\n", "\n", "b = 1\n"], 4, 3);
+        let formatted = owned(&["a\n", "\n", "b = 1\n"]);
+        assert!(rewrite_following_cursors(&mut state, formatted, false));
+        assert_eq!(state.selections, vec![3, 3, 3, 3]);
+    }
+
+    #[test]
+    fn rewrite_keeps_caret_after_the_same_characters_when_reindented() {
+        let mut state = doc(&["{\n", "x = 1\n", "}\n"], 2, 5);
+        let formatted = owned(&["{\n", "    x = 1\n", "}\n"]);
+        assert!(rewrite_following_cursors(&mut state, formatted, false));
+        assert_eq!(state.selections, vec![2, 9, 2, 9]);
+    }
+
+    #[test]
+    fn rewrite_moves_caret_in_indentation_to_the_new_indentation() {
+        let mut state = doc(&["{\n", "  x\n", "}\n"], 2, 3);
+        let formatted = owned(&["{\n", "    x\n", "}\n"]);
+        assert!(rewrite_following_cursors(&mut state, formatted, false));
+        assert_eq!(state.selections, vec![2, 5, 2, 5]);
+    }
+
+    #[test]
+    fn rewrite_marks_syntax_dirty_from_the_first_changed_line() {
+        let mut state = doc(&["  a\n", "b\n", "c\n"], 3, 1);
+        assert!(rewrite_following_cursors(
+            &mut state,
+            owned(&["a\n", "b\n", "c\n"]),
+            false
+        ));
+        assert_eq!(state.syntax_dirty_from, 1);
+    }
 
     fn find_regex(pattern: &str) -> crate::editor::regex::NativeRegex {
         let flags = crate::editor::regex::CompileFlags {

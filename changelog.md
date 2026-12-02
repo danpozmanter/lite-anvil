@@ -1,5 +1,11 @@
 # Change Log
 
+## [2.18.2] - 2026-12-02 - Steady inlay hints and cursor through format on save.
+
+* Inlay hints stay in place while you edit: hints after the edited text move with it, hints inside it are hidden, and a type hint follows the name it annotates as you retype it. Hints are no longer cleared on every edit and redrawn when the server answers, which shifted the line back and forth with each keystroke.
+* Saving with the cursor on a freshly indented empty line keeps that indentation and the cursor where it was, as in VS Code, instead of letting format on save strip the line and pull the cursor to column 1. Format Document still strips it.
+* After formatting, every cursor stays after the same text it was after: re-indented lines and blank lines added or removed above no longer move it to another line or column.
+
 ## [2.18.1] - 2026-12-02 - Syntax updates for Gossamer 0.87.0.
 
 * Gossamer highlighting marks the current collection and runtime types (`Map`, `Set`, `Deque`, `Queue`, `Stack`, `MinHeap`, `MaxHeap`, `Iterator`, `Range`, `DynValue`, `Simd`, `Mask`, `MutexCell`, `Reverse`) and no longer marks the retired `HashMap`, `HashSet`, `VecDeque`, and `LinkedList` names or the declined `go`.

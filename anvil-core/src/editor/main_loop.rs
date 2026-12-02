@@ -8580,24 +8580,19 @@ pub fn run(
                                 }
                                 let already_pending =
                                     lsp_state.pending_request_uris.values().any(|u| u == &uri);
-                                if lsp_state.inlay_hints_uri != uri && !already_pending {
-                                    let line_count = doc
-                                        .view
-                                        .buffer_id
-                                        .and_then(|id| {
-                                            buffer::with_buffer(id, |b| Ok(b.lines.len())).ok()
+                                if lsp_state.inlay_hints_uri != uri
+                                    && !already_pending
+                                    && let Some((line_count, change_id)) =
+                                        doc.view.buffer_id.and_then(|id| {
+                                            buffer::with_buffer(id, |b| {
+                                                Ok((b.lines.len(), b.change_id))
+                                            })
+                                            .ok()
                                         })
-                                        .unwrap_or(100);
-                                    let req_id = lsp_state.next_id();
-                                    lsp_state
-                                        .pending_requests
-                                        .insert(req_id, "textDocument/inlayHint".to_string());
-                                    lsp_state.pending_request_uris.insert(req_id, uri.clone());
-                                    let _ = lsp::send_message(
-                                        tid,
-                                        &lsp_inlay_hint_request(req_id, &uri, 0, line_count),
-                                    );
+                                {
+                                    lsp_state.request_inlay_hints(tid, &uri, line_count, change_id);
                                     lsp_state.inlay_hints.clear();
+                                    lsp_state.inlay_basis.clear();
                                     lsp_state.inlay_hints_uri = uri;
                                     for d in &mut docs {
                                         d.cached_change_id = -1;
@@ -8617,25 +8612,17 @@ pub fn run(
                                 let is_lsp_file = ext_to_lsp_filetype(ext)
                                     .map(|ft| ft == lsp_state.filetype)
                                     .unwrap_or(false);
-                                if is_lsp_file {
-                                    let uri = path_to_uri(&doc.path);
-                                    let line_count = doc
-                                        .view
-                                        .buffer_id
-                                        .and_then(|id| {
-                                            buffer::with_buffer(id, |b| Ok(b.lines.len())).ok()
+                                if is_lsp_file
+                                    && let Some((line_count, change_id)) =
+                                        doc.view.buffer_id.and_then(|id| {
+                                            buffer::with_buffer(id, |b| {
+                                                Ok((b.lines.len(), b.change_id))
+                                            })
+                                            .ok()
                                         })
-                                        .unwrap_or(100);
-                                    let req_id = lsp_state.next_request_id;
-                                    lsp_state.next_request_id += 1;
-                                    lsp_state
-                                        .pending_requests
-                                        .insert(req_id, "textDocument/inlayHint".to_string());
-                                    lsp_state.pending_request_uris.insert(req_id, uri.clone());
-                                    let _ = lsp::send_message(
-                                        tid,
-                                        &lsp_inlay_hint_request(req_id, &uri, 0, line_count),
-                                    );
+                                {
+                                    let uri = path_to_uri(&doc.path);
+                                    lsp_state.request_inlay_hints(tid, &uri, line_count, change_id);
                                 }
                             }
                         }
@@ -8886,24 +8873,17 @@ pub fn run(
                                     if ext_to_lsp_filetype(ext)
                                         .map(|ft| ft == lsp_state.filetype)
                                         .unwrap_or(false)
+                                        && let Some((line_count, change_id)) =
+                                            doc.view.buffer_id.and_then(|id| {
+                                                buffer::with_buffer(id, |b| {
+                                                    Ok((b.lines.len(), b.change_id))
+                                                })
+                                                .ok()
+                                            })
                                     {
                                         let uri = path_to_uri(&doc.path);
-                                        let line_count = doc
-                                            .view
-                                            .buffer_id
-                                            .and_then(|id| {
-                                                buffer::with_buffer(id, |b| Ok(b.lines.len())).ok()
-                                            })
-                                            .unwrap_or(100);
-                                        let req_id = lsp_state.next_id();
                                         lsp_state
-                                            .pending_requests
-                                            .insert(req_id, "textDocument/inlayHint".to_string());
-                                        lsp_state.pending_request_uris.insert(req_id, uri.clone());
-                                        let _ = lsp::send_message(
-                                            tid,
-                                            &lsp_inlay_hint_request(req_id, &uri, 0, line_count),
-                                        );
+                                            .request_inlay_hints(tid, &uri, line_count, change_id);
                                     }
                                 }
                             }
@@ -8979,9 +8959,29 @@ pub fn run(
                                     .filter(|d| !d.path.is_empty())
                                     .map(|d| path_to_uri(&d.path))
                                     .unwrap_or_default();
+                                let req_change_id =
+                                    lsp_state.pending_request_change_ids.remove(&id);
                                 if !req_uri.is_empty() && req_uri != active_uri {
                                     continue;
                                 }
+                                let active_lines = docs
+                                    .get(active_tab)
+                                    .and_then(|doc| doc.view.buffer_id)
+                                    .and_then(|id| {
+                                        buffer::with_buffer(id, |b| {
+                                            Ok((b.change_id, b.lines.clone()))
+                                        })
+                                        .ok()
+                                    });
+                                // A reply describes the revision it was asked
+                                // for. After a later edit the held hints, which
+                                // follow the text, are closer to the truth, and
+                                // the debounced flush asks again.
+                                let Some((_, active_lines)) = active_lines
+                                    .filter(|(cid, _)| req_change_id.is_none_or(|rc| rc == *cid))
+                                else {
+                                    continue;
+                                };
                                 if let Some(result) = msg.get("result").and_then(|r| r.as_array()) {
                                     let mut new_hints: Vec<InlayHint> =
                                         Vec::with_capacity(result.len());
@@ -9000,22 +9000,13 @@ pub fn run(
                                             as usize;
                                         // LSP characters are UTF-16 units; the
                                         // editor's columns count chars.
-                                        let col = docs
-                                            .get(active_tab)
-                                            .and_then(|doc| doc.view.buffer_id)
-                                            .and_then(|id| {
-                                                buffer::with_buffer(id, |b| {
-                                                    Ok(b.lines
-                                                        .get(line)
-                                                        .map(|l| {
-                                                            crate::editor::utf16::char_col(
-                                                                l.trim_end_matches('\n'),
-                                                                col,
-                                                            )
-                                                        })
-                                                        .unwrap_or(col))
-                                                })
-                                                .ok()
+                                        let col = active_lines
+                                            .get(line)
+                                            .map(|l| {
+                                                crate::editor::utf16::char_col(
+                                                    l.trim_end_matches('\n'),
+                                                    col,
+                                                )
                                             })
                                             .unwrap_or(col);
                                         let label = if let Some(s) =
@@ -9050,24 +9041,23 @@ pub fn run(
                                         if padding_right {
                                             display = format!("{display} ");
                                         }
+                                        let kind = hint
+                                            .get("kind")
+                                            .and_then(|k| k.as_i64())
+                                            .and_then(InlayHintKind::from_lsp);
                                         new_hints.push(InlayHint {
                                             line,
                                             col,
                                             label: display,
+                                            kind,
                                         });
                                     }
                                     let uri_changed = lsp_state.inlay_hints_uri != req_uri;
-                                    let content_changed = uri_changed
-                                        || lsp_state.inlay_hints.len() != new_hints.len()
-                                        || lsp_state.inlay_hints.iter().zip(new_hints.iter()).any(
-                                            |(a, b)| {
-                                                a.line != b.line
-                                                    || a.col != b.col
-                                                    || a.label != b.label
-                                            },
-                                        );
+                                    let content_changed =
+                                        uri_changed || lsp_state.inlay_hints != new_hints;
                                     let empty = new_hints.is_empty();
                                     lsp_state.inlay_hints = new_hints;
+                                    lsp_state.inlay_basis = active_lines;
                                     lsp_state.inlay_hints_uri = req_uri.clone();
                                     if empty {
                                         if lsp_state.inlay_retry_count < 20 {
@@ -9331,8 +9321,11 @@ pub fn run(
                                                 req_change_id.is_none_or(|want| want == cid)
                                             })
                                     {
+                                        // A save keeps the indentation a caret waits
+                                        // on; Format Document applies the formatter
+                                        // as written.
                                         let changed = buffer::with_buffer_mut(buf_id, |b| {
-                                            Ok(apply_lsp_text_edits(b, edits))
+                                            Ok(apply_lsp_text_edits(b, edits, save_after))
                                         })
                                         .unwrap_or(false);
                                         if changed {
@@ -9628,6 +9621,14 @@ pub fn run(
                                     lsp_state.last_seen_change_id.insert(uri, cur);
                                 }
                                 Some(p) if p != cur => {
+                                    if lsp_state.inlay_hints_uri == uri
+                                        && !lsp_state.inlay_hints.is_empty()
+                                    {
+                                        let _ = buffer::with_buffer(buf_id, |b| {
+                                            lsp_state.follow_inlay_hints(&b.lines);
+                                            Ok(())
+                                        });
+                                    }
                                     lsp_state.last_seen_change_id.insert(uri.clone(), cur);
                                     lsp_state.last_change = Some(Instant::now());
                                     lsp_state.pending_change_uri = Some(uri);
@@ -9701,19 +9702,15 @@ pub fn run(
                                         let _ = lsp::send_message(tid, &change);
                                         lsp_state.document_texts.insert(uri.clone(), text);
                                         request_lsp_diagnostics(tid, &mut lsp_state, &uri);
-                                        // Re-request inlay hints after change is flushed.
-                                        let line_count =
-                                            buffer::with_buffer(buf_id, |b| Ok(b.lines.len()))
-                                                .unwrap_or(100);
-                                        let req_id = lsp_state.next_id();
-                                        lsp_state
-                                            .pending_requests
-                                            .insert(req_id, "textDocument/inlayHint".to_string());
-                                        lsp_state.pending_request_uris.insert(req_id, uri.clone());
-                                        let _ = lsp::send_message(
-                                            tid,
-                                            &lsp_inlay_hint_request(req_id, &uri, 0, line_count),
-                                        );
+                                        if let Ok((line_count, change_id)) =
+                                            buffer::with_buffer(buf_id, |b| {
+                                                Ok((b.lines.len(), b.change_id))
+                                            })
+                                        {
+                                            lsp_state.request_inlay_hints(
+                                                tid, &uri, line_count, change_id,
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -14776,6 +14773,7 @@ fn execute_lsp_code_action(
 fn apply_lsp_text_edits(
     state: &mut crate::editor::buffer::BufferState,
     edits: &[serde_json::Value],
+    keep_open_lines: bool,
 ) -> bool {
     use crate::editor::buffer;
     let text: String = state.lines.concat();
@@ -14839,14 +14837,8 @@ fn apply_lsp_text_edits(
     if !applied {
         return false;
     }
-    buffer::push_undo(state);
-    state.lines = text.split_inclusive('\n').map(str::to_string).collect();
-    if state.lines.is_empty() {
-        state.lines.push(String::new());
-    }
-    buffer::sanitize_selections(&state.lines, &mut state.selections);
-    state.total_bytes = state.lines.iter().map(|l| l.len() as u64).sum();
-    true
+    let new_lines = text.split_inclusive('\n').map(str::to_string).collect();
+    buffer::rewrite_following_cursors(state, new_lines, keep_open_lines)
 }
 
 /// Apply an LSP `WorkspaceEdit` (`changes` or `documentChanges` form) across
@@ -14897,7 +14889,7 @@ fn apply_lsp_workspace_edit(
         let Some(buf_id) = docs[idx].view.buffer_id else {
             continue;
         };
-        let applied = buffer::with_buffer_mut(buf_id, |b| Ok(apply_lsp_text_edits(b, &edits)))
+        let applied = buffer::with_buffer_mut(buf_id, |b| Ok(apply_lsp_text_edits(b, &edits, false)))
             .unwrap_or(false);
         if applied {
             docs[idx].cached_change_id = -1;
@@ -16512,11 +16504,28 @@ mod lsp_code_action_tests {
             },
             "newText": "for n in 0..2 {\n    println!(\"{}\", n)\n}\n"
         })];
-        assert!(apply_lsp_text_edits(&mut state, &edits));
+        assert!(apply_lsp_text_edits(&mut state, &edits, false));
         assert_eq!(
             state.lines.concat(),
             "for n in 0..2 {\n    println!(\"{}\", n)\n}\n"
         );
+    }
+
+    #[test]
+    fn save_format_of_whole_document_keeps_the_open_line_under_the_caret() {
+        let text = "fn get_distance(start: char) -> i64 {\n    let mut total = 0\n    for c in program {\n        \n    }\n    0\n}\n";
+        let mut state = buffer_with(text);
+        state.selections = vec![4, 9, 4, 9];
+        let edits = vec![serde_json::json!({
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 7, "character": 0 }
+            },
+            "newText": text.replace("        \n", "\n")
+        })];
+        assert!(!apply_lsp_text_edits(&mut state, &edits, true));
+        assert_eq!(state.lines.concat(), text);
+        assert_eq!(state.selections, vec![4, 9, 4, 9]);
     }
 
     #[test]
@@ -16538,7 +16547,7 @@ mod lsp_code_action_tests {
                 "newText": "three"
             }),
         ];
-        assert!(apply_lsp_text_edits(&mut state, &edits));
+        assert!(apply_lsp_text_edits(&mut state, &edits, false));
         assert_eq!(state.lines.concat(), "one\nbeta\nthree\n");
     }
 
@@ -16564,7 +16573,7 @@ mod lsp_code_action_tests {
                 "newText": ""
             }),
         ];
-        assert!(apply_lsp_text_edits(&mut state, &edits));
+        assert!(apply_lsp_text_edits(&mut state, &edits, false));
         assert_eq!(state.lines.concat(), "\n");
     }
 
@@ -16587,7 +16596,7 @@ mod lsp_code_action_tests {
                 "newText": "Y"
             }),
         ];
-        assert!(apply_lsp_text_edits(&mut state, &edits));
+        assert!(apply_lsp_text_edits(&mut state, &edits, false));
         assert_eq!(state.lines.concat(), "alpha Y\n");
     }
 
@@ -16610,7 +16619,7 @@ mod lsp_code_action_tests {
                 "newText": "ALPHA"
             }),
         ];
-        assert!(apply_lsp_text_edits(&mut state, &edits));
+        assert!(apply_lsp_text_edits(&mut state, &edits, false));
         assert_eq!(state.lines.concat(), "ALPHA\nbeta\ntail");
     }
 
@@ -16643,7 +16652,7 @@ mod lsp_code_action_tests {
         // Splicing runs last-position-first, so the edit furthest into the
         // document wins and the two that reach into it are dropped rather than
         // taking the editor down.
-        assert!(apply_lsp_text_edits(&mut state, &edits));
+        assert!(apply_lsp_text_edits(&mut state, &edits, false));
         assert_eq!(state.lines.concat(), "alZ\n");
     }
 

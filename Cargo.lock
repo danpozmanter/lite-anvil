@@ -75,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-core"
-version = "2.18.1"
+version = "2.18.2"
 dependencies = [
  "anyhow",
  "bitflags 2.13.0",
@@ -99,6 +99,7 @@ dependencies = [
  "sdl3-sys",
  "serde",
  "serde_json",
+ "similar",
  "thiserror",
  "toml",
 ]
@@ -120,6 +121,16 @@ name = "bitflags"
 version = "2.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4388bee8683e3d04af747c73422af53102d2bd24d9eadb6cbc100baef4b43f8"
+
+[[package]]
+name = "bstr"
+version = "1.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a680398c10c7bc0488067c4612226ea905a85f607134b69f3068d505d58c4214"
+dependencies = [
+ "memchr",
+ "serde_core",
+]
 
 [[package]]
 name = "cc"
@@ -410,7 +421,7 @@ checksum = "68ab91017fe16c622486840e4c83c9a37afeff978bd239b5293d61ece587de66"
 
 [[package]]
 name = "lite-anvil"
-version = "2.18.1"
+version = "2.18.2"
 dependencies = [
  "anvil-core",
  "anyhow",
@@ -462,7 +473,7 @@ dependencies = [
 
 [[package]]
 name = "nano-anvil"
-version = "2.18.1"
+version = "2.18.2"
 dependencies = [
  "anvil-core",
  "anyhow",
@@ -471,7 +482,7 @@ dependencies = [
 
 [[package]]
 name = "note-anvil"
-version = "2.18.1"
+version = "2.18.2"
 dependencies = [
  "anvil-core",
  "anyhow",
@@ -840,6 +851,15 @@ name = "simd-adler32"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "703d5c7ef118737c72f1af64ad2f6f8c5e1921f818cdcb97b8fe6fc69bf66214"
+
+[[package]]
+name = "similar"
+version = "3.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2f8bec09ae8fae0f4f265a4559a9334be3929d8504e9b536df0a41302bd1733"
+dependencies = [
+ "bstr",
+]
 
 [[package]]
 name = "smallvec"

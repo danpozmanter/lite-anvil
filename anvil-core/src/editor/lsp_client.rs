@@ -10,11 +10,119 @@ const RESPAWN_BACKOFF_CAP_MS: u64 = 30_000;
 
 use crate::editor::lsp;
 
+/// What an inlay hint annotates, which decides the side of its position it
+/// keeps when text is inserted exactly there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InlayHintKind {
+    /// Annotates the text before the position, such as a binding's type.
+    Type,
+    /// Annotates the text after the position, such as an argument's parameter.
+    Parameter,
+}
+
+impl InlayHintKind {
+    /// The kind an LSP `InlayHintKind` number names.
+    pub fn from_lsp(kind: i64) -> Option<Self> {
+        match kind {
+            1 => Some(Self::Type),
+            2 => Some(Self::Parameter),
+            _ => None,
+        }
+    }
+}
+
 /// An inlay hint from the LSP.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct InlayHint {
     pub line: usize, // 0-based
     pub col: usize,  // 0-based
     pub label: String,
+    pub kind: Option<InlayHintKind>,
+}
+
+/// The one contiguous region in which two revisions of a document differ.
+/// Positions are 0-based `(line, char column)`.
+#[derive(Debug, PartialEq, Eq)]
+struct TextChange {
+    start: (usize, usize),
+    old_end: (usize, usize),
+    new_end: (usize, usize),
+    /// Lines of the old revision that hold the change.
+    old_lines: std::ops::Range<usize>,
+    /// Lines of the new revision that replace `old_lines`.
+    new_lines: std::ops::Range<usize>,
+}
+
+impl TextChange {
+    /// Where a position of the old revision lands in the new one, or `None`
+    /// when the change replaced the text around it. A position at a pure
+    /// insertion point stays before the inserted text when it binds forward.
+    fn map(&self, pos: (usize, usize), binds_forward: bool) -> Option<(usize, usize)> {
+        let insertion = self.start == self.old_end;
+        if pos < self.start || (pos == self.start && (!insertion || binds_forward)) {
+            Some(pos)
+        } else if pos >= self.old_end {
+            Some(if pos.0 == self.old_end.0 {
+                (self.new_end.0, self.new_end.1 + pos.1 - self.old_end.1)
+            } else {
+                (pos.0 - self.old_end.0 + self.new_end.0, pos.1)
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// The region in which `new` differs from `old`, from their longest common
+/// prefix and suffix, or `None` when they are equal.
+fn text_change(old: &[String], new: &[String]) -> Option<TextChange> {
+    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    if prefix == old.len() && prefix == new.len() {
+        return None;
+    }
+    let suffix = old[prefix..]
+        .iter()
+        .rev()
+        .zip(new[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old_lines = prefix..old.len() - suffix;
+    let new_lines = prefix..new.len() - suffix;
+    let old_chars: Vec<char> = old[old_lines.clone()]
+        .iter()
+        .flat_map(|l| l.chars())
+        .collect();
+    let new_chars: Vec<char> = new[new_lines.clone()]
+        .iter()
+        .flat_map(|l| l.chars())
+        .collect();
+    let head = old_chars
+        .iter()
+        .zip(&new_chars)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let tail = old_chars[head..]
+        .iter()
+        .rev()
+        .zip(new_chars[head..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let advance = |chars: &[char]| {
+        chars.iter().fold((prefix, 0), |(line, col), &c| {
+            if c == '\n' {
+                (line + 1, 0)
+            } else {
+                (line, col + 1)
+            }
+        })
+    };
+    Some(TextChange {
+        start: advance(&old_chars[..head]),
+        old_end: advance(&old_chars[..old_chars.len() - tail]),
+        new_end: advance(&new_chars[..new_chars.len() - tail]),
+        old_lines,
+        new_lines,
+    })
 }
 
 /// A single LSP diagnostic with pre-extracted fields.
@@ -111,6 +219,10 @@ pub(crate) struct LspState {
     /// URI the currently held `inlay_hints` belong to. Used to invalidate
     /// the list when the user switches to a different file.
     pub inlay_hints_uri: String,
+    /// Buffer lines the positions of `inlay_hints` address. Each edit is
+    /// diffed against them so the hints move with the text until the server
+    /// answers for the new revision.
+    pub inlay_basis: Vec<String>,
     pub inlay_retry_at: Option<Instant>,
     pub inlay_retry_count: u32,
     /// Last buffer `change_id` observed per URI. Used to detect any
@@ -176,6 +288,7 @@ impl LspState {
             pending_change_version: 0,
             inlay_hints: Vec::new(),
             inlay_hints_uri: String::new(),
+            inlay_basis: Vec::new(),
             inlay_retry_at: None,
             inlay_retry_count: 0,
             last_seen_change_id: HashMap::new(),
@@ -190,6 +303,40 @@ impl LspState {
         let id = self.next_request_id;
         self.next_request_id += 1;
         id
+    }
+
+    /// Carry the held inlay hints through the edit that turned `inlay_basis`
+    /// into `lines`: hints past the edit shift with the text and hints inside
+    /// it are hidden, so typing never redraws them at stale columns.
+    pub fn follow_inlay_hints(&mut self, lines: &[String]) {
+        let Some(change) = text_change(&self.inlay_basis, lines) else {
+            return;
+        };
+        self.inlay_hints.retain_mut(|hint| {
+            let binds_forward = hint.kind == Some(InlayHintKind::Parameter);
+            match change.map((hint.line, hint.col), binds_forward) {
+                Some((line, col)) => {
+                    hint.line = line;
+                    hint.col = col;
+                    true
+                }
+                None => false,
+            }
+        });
+        self.inlay_basis
+            .splice(change.old_lines, lines[change.new_lines].iter().cloned());
+    }
+
+    /// Ask the server for every inlay hint of `uri`, recording the buffer
+    /// revision the answer will describe so a reply that arrives after a
+    /// later edit is recognized as stale.
+    pub fn request_inlay_hints(&mut self, tid: u64, uri: &str, line_count: usize, change_id: i64) {
+        let req_id = self.next_id();
+        self.pending_requests
+            .insert(req_id, "textDocument/inlayHint".to_string());
+        self.pending_request_uris.insert(req_id, uri.to_string());
+        self.pending_request_change_ids.insert(req_id, change_id);
+        let _ = lsp::send_message(tid, &lsp_inlay_hint_request(req_id, uri, 0, line_count));
     }
 
     pub fn update_push_diagnostics(&mut self, path: String, diagnostics: Vec<Diagnostic>) {
@@ -997,6 +1144,119 @@ pub(crate) fn uri_to_path(uri: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lines(text: &[&str]) -> Vec<String> {
+        text.iter().map(|l| l.to_string()).collect()
+    }
+
+    fn hint(line: usize, col: usize, kind: Option<InlayHintKind>) -> InlayHint {
+        InlayHint {
+            line,
+            col,
+            label: ": i64".to_string(),
+            kind,
+        }
+    }
+
+    fn held(basis: &[&str], hints: Vec<InlayHint>) -> LspState {
+        let mut s = LspState::new();
+        s.inlay_basis = lines(basis);
+        s.inlay_hints = hints;
+        s
+    }
+
+    fn positions(s: &LspState) -> Vec<(usize, usize)> {
+        s.inlay_hints.iter().map(|h| (h.line, h.col)).collect()
+    }
+
+    #[test]
+    fn type_hint_follows_identifier_typed_at_its_end() {
+        let mut s = held(
+            &["let fo = 1\n"],
+            vec![hint(0, 6, Some(InlayHintKind::Type))],
+        );
+        s.follow_inlay_hints(&lines(&["let foo = 1\n"]));
+        assert_eq!(positions(&s), vec![(0, 7)]);
+        assert_eq!(s.inlay_basis, lines(&["let foo = 1\n"]));
+    }
+
+    #[test]
+    fn type_hint_follows_identifier_shortened_by_backspace() {
+        let mut s = held(
+            &["let foo = 1\n"],
+            vec![hint(0, 7, Some(InlayHintKind::Type))],
+        );
+        s.follow_inlay_hints(&lines(&["let fo = 1\n"]));
+        assert_eq!(positions(&s), vec![(0, 6)]);
+    }
+
+    #[test]
+    fn parameter_hint_stays_before_text_inserted_at_its_position() {
+        let mut s = held(
+            &["f(a)\n"],
+            vec![hint(0, 2, Some(InlayHintKind::Parameter))],
+        );
+        s.follow_inlay_hints(&lines(&["f(ba)\n"]));
+        assert_eq!(positions(&s), vec![(0, 2)]);
+    }
+
+    #[test]
+    fn hint_inside_replaced_text_is_hidden() {
+        let mut s = held(&["let abc = 1\n"], vec![hint(0, 5, None)]);
+        s.follow_inlay_hints(&lines(&["let xyz = 1\n"]));
+        assert!(s.inlay_hints.is_empty());
+    }
+
+    #[test]
+    fn hints_on_later_lines_shift_with_inserted_lines() {
+        let mut s = held(
+            &["a\n", "let x = 1\n"],
+            vec![hint(0, 1, None), hint(1, 5, Some(InlayHintKind::Type))],
+        );
+        let new = lines(&["a\n", "b\n", "c\n", "let x = 1\n"]);
+        s.follow_inlay_hints(&new);
+        assert_eq!(positions(&s), vec![(0, 1), (3, 5)]);
+        assert_eq!(s.inlay_basis, new);
+    }
+
+    #[test]
+    fn hint_after_edit_on_same_line_shifts_by_column_delta() {
+        let mut s = held(
+            &["g(a, b)\n"],
+            vec![hint(0, 5, Some(InlayHintKind::Parameter))],
+        );
+        s.follow_inlay_hints(&lines(&["g(abc, b)\n"]));
+        assert_eq!(positions(&s), vec![(0, 7)]);
+    }
+
+    #[test]
+    fn joined_lines_move_hint_onto_the_joined_line() {
+        let mut s = held(&["let a\n", " = f(x)\n"], vec![hint(1, 5, None)]);
+        s.follow_inlay_hints(&lines(&["let a = f(x)\n"]));
+        assert_eq!(positions(&s), vec![(0, 10)]);
+    }
+
+    #[test]
+    fn unchanged_text_leaves_hints_alone() {
+        let mut s = held(&["x\n"], vec![hint(0, 1, None)]);
+        s.follow_inlay_hints(&lines(&["x\n"]));
+        assert_eq!(positions(&s), vec![(0, 1)]);
+    }
+
+    #[test]
+    fn inlay_request_records_revision() {
+        let mut s = LspState::new();
+        s.request_inlay_hints(u64::MAX, "file:///x.gos", 10, 42);
+        let (id, method) = s
+            .pending_requests
+            .iter()
+            .next()
+            .map(|(k, v)| (*k, v.clone()))
+            .unwrap();
+        assert_eq!(method, "textDocument/inlayHint");
+        assert_eq!(s.pending_request_uris[&id], "file:///x.gos");
+        assert_eq!(s.pending_request_change_ids[&id], 42);
+    }
 
     #[test]
     fn lsp_state_new_starts_uninitialized() {

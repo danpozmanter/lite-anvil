@@ -74,6 +74,7 @@ crossbeam-channel = "0.5.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.145"
 toml = "0.8"
+similar = { version = "3.2.1", default-features = false, features = ["std"] }
 
 # macOS shows the software frame through IOSurfaces set as a layer's
 # contents (`renderer/layer.rs`), so SDL never builds its Metal renderer

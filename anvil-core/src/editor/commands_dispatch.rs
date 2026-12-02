@@ -1214,11 +1214,9 @@ match cmd.as_str() {
                             if lsp_state.initialized {
                                 let uri = path_to_uri(&path);
                                 let _ = lsp::send_message(tid, &lsp_did_save(&uri));
-                                let line_count = buffer::with_buffer(buf_id, |b| Ok(b.lines.len())).unwrap_or(100);
-                                let req_id = lsp_state.next_id();
-                                lsp_state.pending_requests.insert(req_id, "textDocument/inlayHint".to_string());
-                                lsp_state.inlay_hints.clear();
-                                let _ = lsp::send_message(tid, &lsp_inlay_hint_request(req_id, &uri, 0, line_count));
+                                if let Ok((line_count, change_id)) = buffer::with_buffer(buf_id, |b| Ok((b.lines.len(), b.change_id))) {
+                                    lsp_state.request_inlay_hints(tid, &uri, line_count, change_id);
+                                }
                             }
                         }
                     }
@@ -1239,7 +1237,6 @@ match cmd.as_str() {
             && lsp_state.transport_id.is_some()
             && lsp_state.initialized
         {
-            lsp_state.inlay_hints.clear();
             let ext = doc.path.rsplit('.').next().unwrap_or("");
             if !doc.path.is_empty() && ext_to_lsp_filetype(ext).is_some() {
                 lsp_state.last_change = Some(Instant::now());
@@ -1668,7 +1665,6 @@ _ => {
         | "core:sort-lines" | "doc:fold" | "doc:unfold" | "doc:unfold-all"
     );
     if is_edit_cmd && lsp_state.transport_id.is_some() && lsp_state.initialized {
-        lsp_state.inlay_hints.clear();
         if let Some(doc) = docs.get(active_tab) {
             if !doc.path.is_empty() {
                 lsp_state.last_change = Some(Instant::now());
