@@ -1,5 +1,9 @@
 # Change Log
 
+## [2.18.1] - 2026-12-02 - Syntax updates for Gossamer 0.87.0.
+
+* Gossamer highlighting marks the current collection and runtime types (`Map`, `Set`, `Deque`, `Queue`, `Stack`, `MinHeap`, `MaxHeap`, `Iterator`, `Range`, `DynValue`, `Simd`, `Mask`, `MutexCell`, `Reverse`) and no longer marks the retired `HashMap`, `HashSet`, `VecDeque`, and `LinkedList` names or the declined `go`.
+
 ## [2.18.0] - 2026-12-01 - Read-only mode, focus mode, and Open Containing Folder.
 
 * `--read-only` launches Lite Anvil, Nano Anvil, or Note Anvil for viewing: documents refuse edits, and saving, creating, renaming, and deleting files, replace in files, and Git pull / push / commit / stash are refused with a status message. The window title carries a `[Read Only]` tag (visible in focus mode and the taskbar too), the status bar shows `Read Only` in the accent color, the sidebar menu leaves out New / Rename / Delete, and the launch does not overwrite the saved session.

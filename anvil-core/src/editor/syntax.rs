@@ -944,7 +944,10 @@ mod tests {
         let entry = matched.unwrap();
         assert_eq!(entry.name, "Gossamer");
         let def = entry.load_full().expect("gossamer.json must load_full");
-        assert_eq!(def.symbols.get("go").map(String::as_str), Some("keyword"));
+        assert_eq!(
+            def.symbols.get("defer").map(String::as_str),
+            Some("keyword")
+        );
         assert_eq!(def.symbols.get("fn").map(String::as_str), Some("keyword"));
         assert_eq!(
             def.symbols.get("Sender").map(String::as_str),
@@ -1047,8 +1050,15 @@ mod tests {
             "FnMut",
             "FnOnce",
             "RwLock",
-            "VecDeque",
-            "LinkedList",
+            "Map",
+            "Set",
+            "Deque",
+            "Queue",
+            "Stack",
+            "MinHeap",
+            "MaxHeap",
+            "MutexCell",
+            "DynValue",
         ] {
             assert_eq!(
                 def.symbols.get(ty).map(String::as_str),
@@ -1060,6 +1070,14 @@ mod tests {
             assert!(
                 !def.symbols.contains_key(absent),
                 "`{absent}` is Rust-only, not Gossamer"
+            );
+        }
+        // Retired spellings Gossamer rejects with a rename hint, and the
+        // declined detached `go`.
+        for retired in ["HashMap", "HashSet", "VecDeque", "LinkedList", "go"] {
+            assert!(
+                !def.symbols.contains_key(retired),
+                "`{retired}` is not a Gossamer name"
             );
         }
         let compiled = crate::editor::tokenizer::compile_from_definition(&def)
