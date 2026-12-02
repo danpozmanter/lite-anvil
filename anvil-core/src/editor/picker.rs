@@ -269,10 +269,15 @@ pub enum DetectedIndent {
 
 /// Detect the indentation style of the first `max_lines` non-blank lines, or
 /// `None` when they carry too little indentation to decide.
+///
+/// The width is the most common step between consecutive lines' indentation,
+/// not any absolute width, so a few lines at a stray depth cannot outvote the
+/// nesting the rest of the text follows. Ties go to the smaller step.
 pub fn detect_indent(lines: &[String], max_lines: usize) -> Option<DetectedIndent> {
-    use std::collections::HashMap;
-    let mut counts: HashMap<usize, usize> = HashMap::new();
+    let mut steps: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
     let mut tabs = 0usize;
+    let mut spaced = 0usize;
+    let mut previous: Option<usize> = None;
     for text in lines
         .iter()
         .filter(|line| !line.trim().is_empty())
@@ -282,56 +287,30 @@ pub fn detect_indent(lines: &[String], max_lines: usize) -> Option<DetectedInden
             tabs += 1;
             continue;
         }
-        let spaces = text.chars().take_while(|ch| *ch == ' ').count();
-        // Single-space leads are almost always accidental (continuations,
-        // stray spaces); only widths >= 2 count as real indentation.
-        if spaces > 1 {
-            *counts.entry(spaces).or_insert(0) += 1;
+        let width = text.chars().take_while(|ch| *ch == ' ').count();
+        if width > 1 {
+            spaced += 1;
         }
+        // A one-column step is alignment or a stray space, not a nesting level.
+        if let Some(step) = previous.map(|prev| width.abs_diff(prev))
+            && step > 1
+        {
+            *steps.entry(step).or_default() += 1;
+        }
+        previous = Some(width);
     }
-    let mut widths: Vec<usize> = counts.keys().copied().collect();
-    widths.sort_by(|a, b| b.cmp(a));
-    // Try each observed width as a candidate, largest first. A candidate's
-    // score is the count of OTHER occurrences whose width is a multiple of
-    // it. A smaller width that occurs more than once (or is the smallest
-    // observed width) and is not a multiple of the candidate vetoes it —
-    // this keeps alignment-style continuations (e.g. 19-space wraps in a
-    // 4-space-indented file) from pulling the winner down to 1.
-    let smallest = widths.last().copied();
-    let mut best_size = 0usize;
-    let mut best_score = 0usize;
-    for &candidate in &widths {
-        let mut score = 0usize;
-        let mut vetoed = false;
-        for &w in &widths {
-            let c = counts[&w];
-            if w == candidate {
-                score += c.saturating_sub(1);
-            } else if w % candidate == 0 {
-                score += c;
-            } else if candidate > w && (c > 1 || Some(w) == smallest) {
-                vetoed = true;
-                break;
-            }
-        }
-        if vetoed {
-            continue;
-        }
-        if score > best_score {
-            best_score = score;
-            best_size = candidate;
-        }
-        if score > 0 {
-            break;
-        }
+    if tabs > spaced {
+        return Some(DetectedIndent::Tabs);
     }
-    if tabs > best_score {
-        Some(DetectedIndent::Tabs)
-    } else if best_score > 0 {
-        Some(DetectedIndent::Spaces(best_size))
-    } else {
-        None
+    if spaced < 2 {
+        return None;
     }
+    steps
+        .into_iter()
+        .max_by(|(a_step, a_count), (b_step, b_count)| {
+            a_count.cmp(b_count).then(b_step.cmp(a_step))
+        })
+        .map(|(step, _)| DetectedIndent::Spaces(step))
 }
 
 /// Check if a file should trigger editor auto-restart on save.
@@ -462,6 +441,44 @@ mod tests {
         lines.push("                   help=\"x\"\n".into());
         lines.push("                   metavar=\"y\"\n".into());
         assert_eq!(detect_indent(&lines, 150), Some(DetectedIndent::Spaces(4)));
+    }
+
+    #[test]
+    fn indent_detection_four_spaces_outvotes_a_few_lines_at_two() {
+        let text = "use std::io\n\
+                    \n\
+                    fn next(counts: Map<i64, i64>) -> i64 {\n\
+                    \x20 if counts.contains(current) {\n\
+                    \x20 target = current\n\
+                    \x20 total += 6\n\
+                    }\n\
+                    \n\
+                    fn distance(start: char) -> i64 {\n\
+                    \x20   let mut total = 0\n\
+                    \x20   let mut current = CMAP[start]\n\
+                    \x20   loop {\n\
+                    \x20       counts.inc(current, -1)\n\
+                    \x20       current = target\n\
+                    \x20   }\n\
+                    \x20   total\n\
+                    }\n";
+        let lines: Vec<String> = text.split_inclusive('\n').map(String::from).collect();
+        assert_eq!(detect_indent(&lines, 150), Some(DetectedIndent::Spaces(4)));
+    }
+
+    #[test]
+    fn indent_detection_nested_two_spaces() {
+        let lines: Vec<String> = [0, 2, 4, 6, 4, 2, 0, 2, 4, 2]
+            .iter()
+            .map(|w| format!("{}x\n", " ".repeat(*w)))
+            .collect();
+        assert_eq!(detect_indent(&lines, 150), Some(DetectedIndent::Spaces(2)));
+    }
+
+    #[test]
+    fn indent_detection_undecided_for_lines_at_one_depth() {
+        let lines = vec!["        a()\n".into(), "        b()\n".into()];
+        assert_eq!(detect_indent(&lines, 150), None);
     }
 
     #[test]

@@ -566,9 +566,11 @@ pub(crate) fn restore_session_docs(
             docs.push(OpenDoc::untitled(buf_id, saved_change_id, saved_signature));
         } else if open_file_into(file, docs, use_git) {
             if let Some(text) = unsaved
-                && let Some(buf_id) = docs.last().and_then(|doc| doc.view.buffer_id)
+                && let Some(doc) = docs.last_mut()
+                && let Some(buf_id) = doc.view.buffer_id
             {
                 apply_unsaved_text(buf_id, text);
+                doc.refresh_indent();
             }
             opened.push(file.clone());
         }
@@ -789,13 +791,22 @@ impl OpenDoc {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| path.to_string());
-        if let Some(buf_id) = self.view.buffer_id {
-            let (indent_type, indent_size) =
-                buffer::with_buffer(buf_id, |b| Ok(resolve_indent(path, &b.lines)))
-                    .unwrap_or_else(|_| resolve_indent(path, &[]));
-            self.indent_type = indent_type.to_string();
-            self.indent_size = indent_size;
-        }
+        self.refresh_indent();
+    }
+
+    /// Resolve the indent style and width again from the path and the text the
+    /// buffer holds now, after something other than typing replaced that text:
+    /// a formatter's edits, a reload from disk, restored unsaved text, or a new name.
+    pub(crate) fn refresh_indent(&mut self) {
+        let Some(buf_id) = self.view.buffer_id else {
+            return;
+        };
+        let path = self.path.as_str();
+        let (indent_type, indent_size) =
+            buffer::with_buffer(buf_id, |b| Ok(resolve_indent(path, &b.lines)))
+                .unwrap_or_else(|_| resolve_indent(path, &[]));
+        self.indent_type = indent_type.to_string();
+        self.indent_size = indent_size;
     }
 }
 
@@ -959,6 +970,35 @@ mod tests {
         assert_eq!((doc.indent_type.as_str(), doc.indent_size), ("soft", 2));
         doc.set_path("/p/main.gos");
         assert_eq!(doc.name, "main.gos");
+        assert_eq!((doc.indent_type.as_str(), doc.indent_size), ("soft", 4));
+    }
+
+    #[test]
+    fn refresh_indent_follows_text_a_formatter_rewrote() {
+        install_indent_defaults(2, false);
+        let buf_id = buffer::insert_buffer(buffer::default_buffer_state());
+        let mut doc = OpenDoc::untitled(buf_id, 1, 0);
+        let two = ["fn main() {\n", "  if x {\n", "    a()\n", "  }\n", "}\n"];
+        buffer::with_buffer_mut(buf_id, |b| {
+            b.lines = two.iter().map(|l| l.to_string()).collect();
+            Ok(())
+        })
+        .unwrap();
+        doc.set_path("/p/main.gos");
+        assert_eq!((doc.indent_type.as_str(), doc.indent_size), ("soft", 2));
+        let formatted = [
+            "fn main() {\n",
+            "    if x {\n",
+            "        a()\n",
+            "    }\n",
+            "}\n",
+        ];
+        buffer::with_buffer_mut(buf_id, |b| {
+            b.lines = formatted.iter().map(|l| l.to_string()).collect();
+            Ok(())
+        })
+        .unwrap();
+        doc.refresh_indent();
         assert_eq!((doc.indent_type.as_str(), doc.indent_size), ("soft", 4));
     }
 

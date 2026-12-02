@@ -1,5 +1,11 @@
 # Change Log
 
+## [2.18.3] - 2026-12-02 - Indentation fixes.
+
+* A file's indent width comes from the step between its lines' indentation, so a handful of lines at a stray depth no longer turn a 4-space Gossamer, Rust, or Python file into a 2-space one, and the next block you open indents with 4.
+* After format on save, Format Document, or a reload from disk rewrites a file, new lines indent at the width the rewritten text uses instead of the width the file had when it was opened.
+* Pasting lines copied from inside a nested block keeps their depth instead of losing a level, and pasting into a document whose width differs from the snippet's scales each level by the step the snippet uses, keeping alignment spaces.
+
 ## [2.18.2] - 2026-12-02 - Steady inlay hints and cursor through format on save.
 
 * Inlay hints stay in place while you edit: hints after the edited text move with it, hints inside it are hidden, and a type hint follows the name it annotates as you retype it. Hints are no longer cleared on every edit and redrawn when the server answers, which shifted the line back and forth with each keystroke.

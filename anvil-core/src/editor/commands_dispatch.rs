@@ -1419,6 +1419,7 @@ match cmd.as_str() {
                     doc.saved_change_id = cid;
                     doc.saved_signature = sig;
                 }
+                doc.refresh_indent();
                 doc.cached_change_id = -1;
                 doc.cached_render = std::sync::Arc::new(Vec::new());
             }

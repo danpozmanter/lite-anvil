@@ -4771,6 +4771,7 @@ pub fn run(
                                             doc.saved_change_id = cid;
                                             doc.saved_signature = sig;
                                         }
+                                        doc.refresh_indent();
                                     }
                                 }
                                 nag = Nag::None;
@@ -9332,6 +9333,7 @@ pub fn run(
                                             docs[idx].cached_change_id = -1;
                                             docs[idx].cached_render =
                                                 std::sync::Arc::new(Vec::new());
+                                            docs[idx].refresh_indent();
                                             if save_after {
                                                 let path = docs[idx].path.clone();
                                                 let atomic = config.files.atomic_save;
@@ -9907,6 +9909,7 @@ pub fn run(
                                 }
                                 Ok(())
                             });
+                            doc.refresh_indent();
                         }
                     }
                 }
@@ -10162,6 +10165,7 @@ pub fn run(
                             doc.saved_change_id = cid;
                             doc.saved_signature = disk.signature;
                         }
+                        doc.refresh_indent();
                     }
                 }
                 redraw = true;
@@ -14909,65 +14913,48 @@ fn apply_lsp_workspace_edit(
     changed
 }
 
-/// Convert pasted text's leading whitespace to match the document's indent
-/// style. Detects whether the clipboard content uses tabs or spaces, then
-/// re-indents every line to the target style (preserving relative depth).
+/// Convert pasted text's leading whitespace to the document's indent style and
+/// width, keeping each line's depth. The paste's own unit is the step between
+/// its lines' indentation; a paste that shows no step (one line, or lines all
+/// at one depth) keeps its spaces in a space-indented document.
 fn convert_paste_indent(text: &str, doc_indent_type: &str, doc_indent_size: usize) -> String {
+    use crate::editor::picker::{DetectedIndent, detect_indent};
     let size = doc_indent_size.max(1);
-    // Detect the paste's dominant indent character: if any non-blank line
-    // starts with a tab, treat the paste as tab-indented; otherwise spaces.
-    let paste_uses_tabs = text.lines().any(|l| l.starts_with('\t'));
-    let paste_uses_spaces = !paste_uses_tabs && text.lines().any(|l| l.starts_with(' '));
-    // Detect the paste's space-indent width (smallest leading-space run > 0).
-    let paste_space_width = if paste_uses_spaces {
-        text.lines()
-            .filter(|l| l.starts_with(' '))
-            .map(|l| l.chars().take_while(|c| *c == ' ').count())
-            .filter(|&n| n > 0)
-            .min()
-            .unwrap_or(size)
-    } else {
-        size
-    };
     let doc_uses_tabs = doc_indent_type == "hard";
-    // No conversion needed if both sides agree.
-    if paste_uses_tabs == doc_uses_tabs && (!paste_uses_spaces || paste_space_width == size) {
+    let paste_uses_tabs = text.lines().any(|l| l.starts_with('\t'));
+    let lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
+    let paste_unit = match detect_indent(&lines, usize::MAX) {
+        Some(DetectedIndent::Spaces(width)) if !paste_uses_tabs => Some(width),
+        _ => None,
+    };
+    let unchanged = if paste_uses_tabs {
+        doc_uses_tabs
+    } else {
+        !doc_uses_tabs && paste_unit.is_none_or(|unit| unit == size)
+    };
+    if unchanged {
         return text.to_string();
     }
+    let space_unit = paste_unit.unwrap_or(size);
     let mut out = String::with_capacity(text.len());
     for (i, line) in text.split('\n').enumerate() {
         if i > 0 {
             out.push('\n');
         }
-        // Count the indent level of this line in the paste's style.
-        let (indent_level, rest_start) = if paste_uses_tabs {
-            let tabs = line.chars().take_while(|c| *c == '\t').count();
-            let byte = line
-                .char_indices()
-                .nth(tabs)
-                .map(|(i, _)| i)
-                .unwrap_or(line.len());
-            (tabs, byte)
+        let (lead, unit) = if paste_uses_tabs {
+            (line.chars().take_while(|c| *c == '\t').count(), 1)
         } else {
-            let spaces = line.chars().take_while(|c| *c == ' ').count();
-            let byte = line
-                .char_indices()
-                .nth(spaces)
-                .map(|(i, _)| i)
-                .unwrap_or(line.len());
-            (spaces / paste_space_width, byte)
+            (line.chars().take_while(|c| *c == ' ').count(), space_unit)
         };
-        // Re-indent in the document's style.
+        // Leading tabs and spaces are one byte each, so `lead` is a byte offset.
+        let (level, remainder) = (lead / unit, lead % unit);
         if doc_uses_tabs {
-            for _ in 0..indent_level {
-                out.push('\t');
-            }
+            out.push_str(&"\t".repeat(level));
         } else {
-            for _ in 0..indent_level * size {
-                out.push(' ');
-            }
+            out.push_str(&" ".repeat(level * size));
         }
-        out.push_str(&line[rest_start..]);
+        out.push_str(&" ".repeat(remainder));
+        out.push_str(&line[lead..]);
     }
     out
 }
@@ -16852,7 +16839,10 @@ mod lsp_state_switch_tests {
 
 #[cfg(all(test, feature = "sdl"))]
 mod indent_tests {
-    use super::{carried_indent, newline_indent, smart_backspace_span, smart_indent_opens_block};
+    use super::{
+        carried_indent, convert_paste_indent, newline_indent, smart_backspace_span,
+        smart_indent_opens_block,
+    };
 
     #[test]
     fn plain_text_newline_does_not_auto_indent() {
@@ -16953,6 +16943,45 @@ mod indent_tests {
     #[test]
     fn smart_backspace_skips_col_one() {
         assert_eq!(smart_backspace_span("    ", 1, "soft", 4), None);
+    }
+
+    #[test]
+    fn paste_of_lines_at_one_depth_keeps_their_spaces() {
+        let text = "        let a = 1\n        let b = 2";
+        assert_eq!(convert_paste_indent(text, "soft", 4), text);
+        assert_eq!(convert_paste_indent(text, "soft", 2), text);
+    }
+
+    #[test]
+    fn paste_of_four_space_block_into_four_space_doc_is_unchanged() {
+        let text = "loop {\n    a()\n    if x {\n        b()\n    }\n}";
+        assert_eq!(convert_paste_indent(text, "soft", 4), text);
+    }
+
+    #[test]
+    fn paste_of_two_space_block_into_four_space_doc_doubles_each_level() {
+        let text = "loop {\n  a()\n  if x {\n    b()\n  }\n}";
+        assert_eq!(
+            convert_paste_indent(text, "soft", 4),
+            "loop {\n    a()\n    if x {\n        b()\n    }\n}"
+        );
+    }
+
+    #[test]
+    fn paste_of_tab_block_into_space_doc_uses_doc_width() {
+        assert_eq!(
+            convert_paste_indent("if x {\n\ta()\n}", "soft", 4),
+            "if x {\n    a()\n}"
+        );
+    }
+
+    #[test]
+    fn paste_of_space_block_into_tab_doc_uses_tabs() {
+        let text = "if x {\n    a()\n    if y {\n        b()\n    }\n}";
+        assert_eq!(
+            convert_paste_indent(text, "hard", 4),
+            "if x {\n\ta()\n\tif y {\n\t\tb()\n\t}\n}"
+        );
     }
 }
 
