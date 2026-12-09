@@ -150,8 +150,13 @@ match cmd.as_str() {
         Instant::now(),
     ));
 }
-"sidebar:new" => {
+"sidebar:new" | "sidebar:new-folder" => {
     if let Some((path, is_dir)) = sidebar_menu_target.take() {
+        sidebar_new_entry_kind = if cmd == "sidebar:new-folder" {
+            NewEntryKind::Folder
+        } else {
+            NewEntryKind::File
+        };
         let dir = if is_dir {
             path
         } else {

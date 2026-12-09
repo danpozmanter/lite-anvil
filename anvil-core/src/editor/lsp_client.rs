@@ -442,11 +442,31 @@ fn same_diagnostic(left: &Diagnostic, right: &Diagnostic) -> bool {
         && left.message == right.message
 }
 
+/// One accepted-ready entry of the completion popup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CompletionItem {
+    pub label: String,
+    pub detail: String,
+    /// Text inserted on accept, with any snippet syntax already expanded.
+    pub insert_text: String,
+    /// Char offset into `insert_text` where the caret lands after insertion.
+    pub caret: usize,
+    /// UTF-16 column on the cursor line where the replaced text starts, when
+    /// the server sent a `textEdit` there. Otherwise the word before the
+    /// cursor is replaced.
+    pub replace_start_utf16: Option<usize>,
+}
+
+/// Completion rows shown at once; the popup scrolls through the rest.
+pub(crate) const COMPLETION_VISIBLE_ROWS: usize = 10;
+
 /// Autocomplete popup state for LSP completions.
 pub(crate) struct CompletionState {
-    pub items: Vec<(String, String, String)>,
+    pub items: Vec<CompletionItem>,
     pub visible: bool,
     pub selected: usize,
+    /// Index of the first row drawn; keeps `selected` inside the visible window.
+    pub scroll: usize,
     pub line: usize,
     pub col: usize,
     /// `id` of the most recently-sent `textDocument/completion`
@@ -462,17 +482,241 @@ impl CompletionState {
             items: Vec::new(),
             visible: false,
             selected: 0,
+            scroll: 0,
             line: 0,
             col: 0,
             latest_request_id: 0,
         }
     }
 
+    /// Replace the list and show it with the first item selected.
+    pub fn show(&mut self, items: Vec<CompletionItem>) {
+        self.items = items;
+        self.selected = 0;
+        self.scroll = 0;
+        self.visible = !self.items.is_empty();
+    }
+
     pub fn hide(&mut self) {
         self.visible = false;
         self.items.clear();
         self.selected = 0;
+        self.scroll = 0;
     }
+
+    /// Move the selection by `delta` rows, clamped to the list, scrolling to keep it visible.
+    pub fn move_selection(&mut self, delta: isize) {
+        let Some(last) = self.items.len().checked_sub(1) else {
+            return;
+        };
+        self.selected = self.selected.saturating_add_signed(delta).min(last);
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        } else if self.selected >= self.scroll + COMPLETION_VISIBLE_ROWS {
+            self.scroll = self.selected + 1 - COMPLETION_VISIBLE_ROWS;
+        }
+    }
+
+    /// The rows currently drawn, paired with their index in `items`.
+    pub fn visible_items(&self) -> impl Iterator<Item = (usize, &CompletionItem)> {
+        self.items
+            .iter()
+            .enumerate()
+            .skip(self.scroll)
+            .take(COMPLETION_VISIBLE_ROWS)
+    }
+}
+
+/// Builds the popup list from a `textDocument/completion` result: the items
+/// matching `prefix`, ordered by `sortText` (falling back to the label) as
+/// the protocol specifies, with duplicate labels dropped.
+pub(crate) fn completion_items_from_result(
+    result: &serde_json::Value,
+    prefix: &str,
+) -> Vec<CompletionItem> {
+    let raw = result
+        .as_array()
+        .or_else(|| result.get("items").and_then(|v| v.as_array()));
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    let mut keyed: Vec<(String, CompletionItem)> = raw
+        .iter()
+        .filter_map(|item| {
+            let label = item.get("label")?.as_str()?.to_string();
+            let filter = item
+                .get("filterText")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&label);
+            if !filter.starts_with(prefix) {
+                return None;
+            }
+            let sort_key = item
+                .get("sortText")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&label)
+                .to_string();
+            let detail = item
+                .get("detail")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let text_edit = item.get("textEdit");
+            let raw_text = text_edit
+                .and_then(|te| te.get("newText"))
+                .or_else(|| item.get("insertText"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(&label);
+            let is_snippet = item.get("insertTextFormat").and_then(|v| v.as_u64()) == Some(2);
+            let (insert_text, caret) = if is_snippet {
+                expand_snippet(raw_text)
+            } else {
+                (raw_text.to_string(), raw_text.chars().count())
+            };
+            // A plain edit carries `range`; an insert/replace edit carries
+            // `insert`, the range that ends at the cursor.
+            let replace_start_utf16 = text_edit
+                .and_then(|te| te.get("range").or_else(|| te.get("insert")))
+                .and_then(|range| range.get("start"))
+                .and_then(|start| start.get("character"))
+                .and_then(|v| v.as_u64())
+                .map(|c| c as usize);
+            Some((
+                sort_key,
+                CompletionItem {
+                    label,
+                    detail,
+                    insert_text,
+                    caret,
+                    replace_start_utf16,
+                },
+            ))
+        })
+        .collect();
+    keyed.sort_by(|(ka, a), (kb, b)| ka.cmp(kb).then_with(|| a.label.cmp(&b.label)));
+    let mut seen = HashSet::new();
+    keyed
+        .into_iter()
+        .map(|(_, item)| item)
+        .filter(|item| seen.insert(item.label.clone()))
+        .collect()
+}
+
+/// Expands an LSP snippet into plain text: tabstops vanish, placeholders keep
+/// their default text, choices keep their first option. Answers the text and
+/// the char offset of the final tabstop `$0`, else of tabstop 1, else the end.
+pub(crate) fn expand_snippet(snippet: &str) -> (String, usize) {
+    let mut out = String::new();
+    let mut stops: Vec<(u64, usize)> = Vec::new();
+    expand_snippet_into(&mut snippet.chars().peekable(), &mut out, &mut stops, false);
+    let end = out.chars().count();
+    let caret = stops
+        .iter()
+        .find(|(n, _)| *n == 0)
+        .or_else(|| stops.iter().filter(|(n, _)| *n > 0).min_by_key(|(n, _)| *n))
+        .map_or(end, |(_, at)| *at);
+    (out, caret)
+}
+
+fn expand_snippet_into(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    out: &mut String,
+    stops: &mut Vec<(u64, usize)>,
+    nested: bool,
+) {
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                if let Some(escaped) = chars.next() {
+                    out.push(escaped);
+                }
+            }
+            '}' if nested => return,
+            '$' => match chars.peek() {
+                Some(d) if d.is_ascii_digit() => {
+                    let n = take_number(chars);
+                    stops.push((n, out.chars().count()));
+                }
+                Some('{') => {
+                    chars.next();
+                    if chars.peek().is_some_and(char::is_ascii_digit) {
+                        let n = take_number(chars);
+                        stops.push((n, out.chars().count()));
+                        match chars.next() {
+                            Some(':') => expand_snippet_into(chars, out, stops, true),
+                            Some('|') => {
+                                let mut first = true;
+                                while let Some(ch) = chars.next() {
+                                    match ch {
+                                        '|' => break,
+                                        ',' => first = false,
+                                        '\\' => {
+                                            if let (Some(escaped), true) = (chars.next(), first) {
+                                                out.push(escaped);
+                                            }
+                                        }
+                                        _ if first => out.push(ch),
+                                        _ => {}
+                                    }
+                                }
+                                if chars.peek() == Some(&'}') {
+                                    chars.next();
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        // A variable (`${TM_FILENAME:default}`) keeps its default.
+                        while chars.peek().is_some_and(|ch| *ch != ':' && *ch != '}') {
+                            chars.next();
+                        }
+                        if chars.next() == Some(':') {
+                            expand_snippet_into(chars, out, stops, true);
+                        }
+                    }
+                }
+                Some(ch) if ch.is_ascii_alphabetic() || *ch == '_' => {
+                    while chars
+                        .peek()
+                        .is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+                    {
+                        chars.next();
+                    }
+                }
+                _ => out.push('$'),
+            },
+            _ => out.push(c),
+        }
+    }
+}
+
+/// Char column where an accepted completion's replacement starts on `line`:
+/// the server's `textEdit` start when it lies at or before the cursor, else
+/// the start of the identifier the cursor ends.
+pub(crate) fn completion_replace_start(
+    line: &str,
+    cursor: usize,
+    edit_start_utf16: Option<usize>,
+) -> usize {
+    if let Some(start) = edit_start_utf16.map(|u| crate::editor::utf16::char_col(line, u))
+        && start <= cursor
+    {
+        return start;
+    }
+    let before: Vec<char> = line.chars().take(cursor).collect();
+    before
+        .iter()
+        .rposition(|c| !(c.is_alphanumeric() || *c == '_'))
+        .map_or(0, |i| i + 1)
+}
+
+fn take_number(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> u64 {
+    let mut n = 0u64;
+    while let Some(d) = chars.peek().and_then(|ch| ch.to_digit(10)) {
+        n = n.saturating_mul(10).saturating_add(u64::from(d));
+        chars.next();
+    }
+    n
 }
 
 /// Hover tooltip state for LSP hover info.
@@ -1562,7 +1806,13 @@ mod tests {
     #[test]
     fn completion_state_hide_clears_items_and_selection() {
         let mut c = CompletionState::new();
-        c.items.push(("foo".into(), "bar".into(), "baz".into()));
+        c.items.push(CompletionItem {
+            label: "foo".into(),
+            detail: "bar".into(),
+            insert_text: "baz".into(),
+            caret: 3,
+            replace_start_utf16: None,
+        });
         c.visible = true;
         c.selected = 1;
         c.hide();
@@ -2036,5 +2286,115 @@ mod tests {
         assert!(root.is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn labels(items: &[CompletionItem]) -> Vec<&str> {
+        items.iter().map(|i| i.label.as_str()).collect()
+    }
+
+    #[test]
+    fn completion_items_sort_by_label_without_sort_text() {
+        let result = serde_json::json!([
+            {"label": "to_vec"}, {"label": "push"}, {"label": "clear"}, {"label": "len"}
+        ]);
+        let items = completion_items_from_result(&result, "");
+        assert_eq!(labels(&items), ["clear", "len", "push", "to_vec"]);
+    }
+
+    #[test]
+    fn completion_items_follow_sort_text_over_label() {
+        let result = serde_json::json!({"isIncomplete": false, "items": [
+            {"label": "alpha", "sortText": "2"},
+            {"label": "zeta", "sortText": "1"}
+        ]});
+        let items = completion_items_from_result(&result, "");
+        assert_eq!(labels(&items), ["zeta", "alpha"]);
+    }
+
+    #[test]
+    fn completion_items_keep_every_match_past_the_popup_height() {
+        let raw: Vec<serde_json::Value> = (0..40)
+            .map(|i| serde_json::json!({"label": format!("m{i:02}")}))
+            .collect();
+        let items = completion_items_from_result(&serde_json::Value::Array(raw), "m");
+        assert_eq!(items.len(), 40);
+    }
+
+    #[test]
+    fn completion_items_filter_by_prefix_and_drop_duplicate_labels() {
+        let result = serde_json::json!([
+            {"label": "push"}, {"label": "pop"}, {"label": "len"}, {"label": "push"}
+        ]);
+        let items = completion_items_from_result(&result, "p");
+        assert_eq!(labels(&items), ["pop", "push"]);
+    }
+
+    #[test]
+    fn completion_snippet_item_inserts_plain_text_with_caret_at_final_stop() {
+        let result = serde_json::json!([
+            {"label": "push", "insertText": "push($0)", "insertTextFormat": 2}
+        ]);
+        let item = &completion_items_from_result(&result, "")[0];
+        assert_eq!(item.insert_text, "push()");
+        assert_eq!(item.caret, 5);
+    }
+
+    #[test]
+    fn completion_plain_item_keeps_dollar_signs() {
+        let result = serde_json::json!([{"label": "$x", "insertText": "$x"}]);
+        let item = &completion_items_from_result(&result, "")[0];
+        assert_eq!(item.insert_text, "$x");
+        assert_eq!(item.caret, 2);
+    }
+
+    #[test]
+    fn expand_snippet_keeps_placeholder_and_choice_defaults() {
+        assert_eq!(
+            expand_snippet("f(${1:a}, ${2|x,y|})$0"),
+            ("f(a, x)".to_string(), 7)
+        );
+        assert_eq!(expand_snippet("g(${1:v})"), ("g(v)".to_string(), 2));
+        assert_eq!(expand_snippet("cost \\$5"), ("cost $5".to_string(), 7));
+        assert_eq!(
+            expand_snippet("${1:outer ${2:inner}}"),
+            ("outer inner".to_string(), 0)
+        );
+    }
+
+    #[test]
+    fn completion_replace_start_covers_typed_identifier() {
+        assert_eq!(completion_replace_start("    xs.pu", 9, None), 7);
+        assert_eq!(completion_replace_start("    xs.", 7, None), 7);
+        assert_eq!(completion_replace_start("pu", 2, None), 0);
+    }
+
+    #[test]
+    fn completion_replace_start_prefers_server_edit_start() {
+        assert_eq!(completion_replace_start("std::fm", 7, Some(5)), 5);
+        assert_eq!(completion_replace_start("ab", 1, Some(2)), 0);
+    }
+
+    #[test]
+    fn completion_selection_scrolls_to_stay_visible() {
+        let mut state = CompletionState::new();
+        let items = (0..25)
+            .map(|i| CompletionItem {
+                label: format!("m{i}"),
+                detail: String::new(),
+                insert_text: String::new(),
+                caret: 0,
+                replace_start_utf16: None,
+            })
+            .collect();
+        state.show(items);
+        state.move_selection(12);
+        assert_eq!((state.selected, state.scroll), (12, 3));
+        state.move_selection(-5);
+        assert_eq!((state.selected, state.scroll), (7, 3));
+        state.move_selection(-100);
+        assert_eq!((state.selected, state.scroll), (0, 0));
+        state.move_selection(100);
+        assert_eq!((state.selected, state.scroll), (24, 15));
+        assert_eq!(state.visible_items().count(), COMPLETION_VISIBLE_ROWS);
     }
 }

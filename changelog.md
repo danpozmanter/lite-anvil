@@ -1,5 +1,11 @@
 # Change Log
 
+## [2.18.5] - 2026-12-09 - New Folder in the sidebar, complete and sorted completions.
+
+* The sidebar right-click menu offers New File and New Folder. Right-clicking the empty space below the tree offers both for the project root. A name with slashes, such as `src/util`, creates the nested folders.
+* Completion lists every item the language server sends, sorted alphabetically (or in the server's own ranking where it gives one), and the popup scrolls with Up / Down / Page Up / Page Down. It used to show only the first 20 items, in arrival order, so methods like `push` on a Gossamer `Vec` could be missing.
+* Accepting a completion replaces the word you had typed instead of inserting after it (`pu` + `push` gives `push`, not `pupush`), and snippet text is inserted without its `$0` markers, with the cursor placed at the final tab stop.
+
 ## [2.18.4] - 2026-12-08 - Paste paths into the file picker.
 
 * Pasting an absolute or `~` path into Open File, Open Folder, Save As, or Rename replaces the field. A relative path is inserted at the cursor. `file://` URIs paste as paths.

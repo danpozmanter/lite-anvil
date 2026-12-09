@@ -99,6 +99,7 @@ fn is_file_write_command(command: &str) -> bool {
             | "core:project-replace"
             | "notes:delete-current"
             | "sidebar:new"
+            | "sidebar:new-folder"
             | "sidebar:rename"
             | "sidebar:delete"
             | "git:pull"
@@ -398,6 +399,56 @@ fn expand_sidebar_from_set(
         }
         i += 1;
     }
+}
+
+/// Rescans the project tree, keeping open every folder that is expanded now or saved as expanded.
+fn rescan_sidebar(
+    sidebar_entries: &mut Vec<SidebarEntry>,
+    notes_mode: bool,
+    project_root: &str,
+    show_hidden: bool,
+    userdir: &std::path::Path,
+) {
+    let in_memory_expanded: HashSet<String> = sidebar_entries
+        .iter()
+        .filter(|e| e.is_dir && e.expanded)
+        .map(|e| e.path.clone())
+        .collect();
+    *sidebar_entries = scan_for_sidebar(notes_mode, project_root, show_hidden);
+    restore_expanded_folders(
+        sidebar_entries,
+        userdir,
+        show_hidden,
+        &crate::editor::open_doc::project_session_key(project_root),
+    );
+    expand_sidebar_from_set(sidebar_entries, &in_memory_expanded, show_hidden);
+}
+
+/// What the sidebar's inline name input creates when committed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum NewEntryKind {
+    #[default]
+    File,
+    Folder,
+}
+
+/// Creates `name` inside `dir` as a file or folder, answering its path or a status message.
+fn create_sidebar_entry(dir: &str, name: &str, kind: NewEntryKind) -> Result<String, String> {
+    let full_path = Path::new(dir).join(name);
+    if full_path.exists() {
+        let noun = match kind {
+            NewEntryKind::File => "File",
+            NewEntryKind::Folder => "Folder",
+        };
+        return Err(format!("{noun} already exists: {name}"));
+    }
+    let created = match kind {
+        NewEntryKind::File => std::fs::write(&full_path, ""),
+        NewEntryKind::Folder => std::fs::create_dir_all(&full_path),
+    };
+    created
+        .map(|()| full_path.to_string_lossy().into_owned())
+        .map_err(|e| format!("Create failed: {e}"))
 }
 
 /// A file-type icon: Seti font codepoint + color.
@@ -1931,8 +1982,9 @@ pub fn run(
     // Path being renamed (source). Read by the CmdViewMode::Rename
     // confirm handler to `fs::rename` the file.
     let mut rename_source: String = String::new();
-    // Folder path for the in-progress inline new-file creation (`None` = inactive).
+    // Folder path for the in-progress inline new-entry creation (`None` = inactive).
     let mut sidebar_new_file_dir: Option<String> = None;
+    let mut sidebar_new_entry_kind = NewEntryKind::default();
     // Filename currently being typed into the inline new-file input.
     let mut sidebar_new_file_name: String = String::new();
     // Byte-offset cursor position within `sidebar_new_file_name`.
@@ -2576,44 +2628,49 @@ pub fn run(
                                 redraw = true;
                                 continue;
                             }
-                            "up" => {
-                                if completion.selected > 0 {
-                                    completion.selected -= 1;
-                                }
-                                redraw = true;
-                                continue;
-                            }
-                            "down" => {
-                                if completion.selected + 1 < completion.items.len() {
-                                    completion.selected += 1;
-                                }
+                            "up" | "down" | "pageup" | "pagedown" => {
+                                let page = COMPLETION_VISIBLE_ROWS as isize;
+                                completion.move_selection(match key.as_str() {
+                                    "up" => -1,
+                                    "down" => 1,
+                                    "pageup" => -page,
+                                    _ => page,
+                                });
                                 redraw = true;
                                 continue;
                             }
                             "return" | "keypad enter" | "tab" => {
-                                if let Some((_, _, insert_text)) =
-                                    completion.items.get(completion.selected)
-                                {
-                                    let text = insert_text.clone();
-                                    if let Some(doc) = docs.get_mut(active_tab) {
-                                        if let Some(buf_id) = doc.view.buffer_id {
-                                            let _ = buffer::with_buffer_mut(buf_id, |b| {
-                                                buffer::push_undo(b);
-                                                let line = *b.selections.first().unwrap_or(&1);
-                                                let col = *b.selections.get(1).unwrap_or(&1);
-                                                if line <= b.lines.len() {
-                                                    let l = &mut b.lines[line - 1];
-                                                    let byte_pos = char_to_byte(l, col - 1);
-                                                    l.insert_str(byte_pos, &text);
-                                                    let new_col = col + text.chars().count();
-                                                    b.selections[0] = line;
-                                                    b.selections[1] = new_col;
-                                                    b.selections[2] = line;
-                                                    b.selections[3] = new_col;
-                                                }
-                                                Ok(())
-                                            });
-                                        }
+                                if let Some(item) = completion.items.get(completion.selected) {
+                                    if let Some(buf_id) =
+                                        docs.get(active_tab).and_then(|d| d.view.buffer_id)
+                                    {
+                                        let _ = buffer::with_buffer_mut(buf_id, |b| {
+                                            let line = *b.selections.get(2).unwrap_or(&1);
+                                            let col = *b.selections.get(3).unwrap_or(&1);
+                                            if line == 0 || line > b.lines.len() {
+                                                return Ok(());
+                                            }
+                                            buffer::push_undo(b);
+                                            let l = &mut b.lines[line - 1];
+                                            let cursor = (col - 1).min(l.chars().count());
+                                            let start = completion_replace_start(
+                                                l,
+                                                cursor,
+                                                item.replace_start_utf16,
+                                            );
+                                            let start_byte = char_to_byte(l, start);
+                                            let end_byte = char_to_byte(l, cursor);
+                                            l.replace_range(
+                                                start_byte..end_byte,
+                                                &item.insert_text,
+                                            );
+                                            let new_col = start + item.caret + 1;
+                                            b.selections[0] = line;
+                                            b.selections[1] = new_col;
+                                            b.selections[2] = line;
+                                            b.selections[3] = new_col;
+                                            Ok(())
+                                        });
                                     }
                                 }
                                 completion.hide();
@@ -2713,65 +2770,33 @@ pub fn run(
                                 sidebar_new_file_name.clear();
                                 sidebar_new_file_cursor = 0;
                                 if !name.is_empty() {
-                                    let full_path = std::path::Path::new(&dir)
-                                        .join(&name)
-                                        .to_string_lossy()
-                                        .to_string();
-                                    if std::path::Path::new(&full_path).exists() {
-                                        info_message = Some((
-                                            format!("File already exists: {name}"),
-                                            Instant::now(),
-                                        ));
-                                    } else {
-                                        match std::fs::write(&full_path, "") {
-                                            Ok(()) => {
-                                                if subsystems.has_sidebar()
-                                                    && !project_root.is_empty()
-                                                {
-                                                    // Snapshot in-memory expanded
-                                                    // dirs so the rescan doesn't
-                                                    // collapse the folder the user
-                                                    // just created into.
-                                                    let in_memory_expanded: HashSet<String> =
-                                                        sidebar_entries
-                                                            .iter()
-                                                            .filter(|e| e.is_dir && e.expanded)
-                                                            .map(|e| e.path.clone())
-                                                            .collect();
-                                                    sidebar_entries = scan_for_sidebar(
-                                                        subsystems.has_notes_mode(),
-                                                        &project_root,
-                                                        sidebar_show_hidden,
-                                                    );
-                                                    restore_expanded_folders(
-                                                        &mut sidebar_entries,
-                                                        userdir_path,
-                                                        sidebar_show_hidden,
-                                                        &project_session_key(&project_root),
-                                                    );
-                                                    expand_sidebar_from_set(
-                                                        &mut sidebar_entries,
-                                                        &in_memory_expanded,
-                                                        sidebar_show_hidden,
-                                                    );
-                                                }
-                                                if open_file_into(&full_path, &mut docs, use_git())
-                                                {
-                                                    autoreload.watch(&full_path);
-                                                    active_tab = docs.len() - 1;
-                                                    remember_recent_file(
-                                                        &mut recent_files,
-                                                        &full_path,
-                                                        userdir_path,
-                                                    );
-                                                }
+                                    match create_sidebar_entry(&dir, &name, sidebar_new_entry_kind)
+                                    {
+                                        Ok(full_path) => {
+                                            if subsystems.has_sidebar() && !project_root.is_empty()
+                                            {
+                                                rescan_sidebar(
+                                                    &mut sidebar_entries,
+                                                    subsystems.has_notes_mode(),
+                                                    &project_root,
+                                                    sidebar_show_hidden,
+                                                    userdir_path,
+                                                );
                                             }
-                                            Err(e) => {
-                                                info_message = Some((
-                                                    format!("Create failed: {e}"),
-                                                    Instant::now(),
-                                                ));
+                                            if sidebar_new_entry_kind == NewEntryKind::File
+                                                && open_file_into(&full_path, &mut docs, use_git())
+                                            {
+                                                autoreload.watch(&full_path);
+                                                active_tab = docs.len() - 1;
+                                                remember_recent_file(
+                                                    &mut recent_files,
+                                                    &full_path,
+                                                    userdir_path,
+                                                );
                                             }
+                                        }
+                                        Err(msg) => {
+                                            info_message = Some((msg, Instant::now()));
                                         }
                                     }
                                 }
@@ -4478,27 +4503,12 @@ pub fn run(
                                             }
                                         }
                                         if subsystems.has_sidebar() && !project_root.is_empty() {
-                                            let in_memory_expanded: HashSet<String> =
-                                                sidebar_entries
-                                                    .iter()
-                                                    .filter(|e| e.is_dir && e.expanded)
-                                                    .map(|e| e.path.clone())
-                                                    .collect();
-                                            sidebar_entries = scan_for_sidebar(
+                                            rescan_sidebar(
+                                                &mut sidebar_entries,
                                                 subsystems.has_notes_mode(),
                                                 &project_root,
                                                 sidebar_show_hidden,
-                                            );
-                                            restore_expanded_folders(
-                                                &mut sidebar_entries,
                                                 userdir_path,
-                                                sidebar_show_hidden,
-                                                &project_session_key(&project_root),
-                                            );
-                                            expand_sidebar_from_set(
-                                                &mut sidebar_entries,
-                                                &in_memory_expanded,
-                                                sidebar_show_hidden,
                                             );
                                         }
                                         info_message =
@@ -6425,7 +6435,9 @@ pub fn run(
                                 // across open tabs.
                                 let mut items = Vec::new();
                                 if !config.read_only {
-                                    items.push(MenuItem::action("New", "sidebar:new"));
+                                    items.push(MenuItem::action("New File", "sidebar:new"));
+                                    items
+                                        .push(MenuItem::action("New Folder", "sidebar:new-folder"));
                                     if !entry.is_dir {
                                         items.push(MenuItem::separator());
                                         items.push(MenuItem::action("Rename", "sidebar:rename"));
@@ -6433,6 +6445,21 @@ pub fn run(
                                     }
                                 }
                                 push_path_items(&mut items, "sidebar");
+                                context_menu.show(*x, *y, items);
+                                redraw = true;
+                                continue;
+                            }
+                            // The blank space below the entries creates in the project root.
+                            if disp_idx >= notes_display_rc.len() as i64
+                                && !config.read_only
+                                && !subsystems.has_notes_mode()
+                                && !project_root.is_empty()
+                            {
+                                sidebar_menu_target = Some((project_root.clone(), true));
+                                let items = vec![
+                                    MenuItem::action("New File", "sidebar:new"),
+                                    MenuItem::action("New Folder", "sidebar:new-folder"),
+                                ];
                                 context_menu.show(*x, *y, items);
                                 redraw = true;
                                 continue;
@@ -6657,65 +6684,37 @@ pub fn run(
                             0.0
                         };
                         if *x >= snap_w {
-                            // Commit: create the file and open it.
+                            // Commit: create the entry, opening it when it is a file.
                             let name = sidebar_new_file_name.trim().to_string();
                             let dir = sidebar_new_file_dir.take().unwrap_or_default();
                             sidebar_new_file_name.clear();
                             sidebar_new_file_cursor = 0;
                             if !name.is_empty() {
-                                let full_path = std::path::Path::new(&dir)
-                                    .join(&name)
-                                    .to_string_lossy()
-                                    .to_string();
-                                if std::path::Path::new(&full_path).exists() {
-                                    info_message = Some((
-                                        format!("File already exists: {name}"),
-                                        Instant::now(),
-                                    ));
-                                } else {
-                                    match std::fs::write(&full_path, "") {
-                                        Ok(()) => {
-                                            if subsystems.has_sidebar() && !project_root.is_empty()
-                                            {
-                                                let in_memory_expanded: HashSet<String> =
-                                                    sidebar_entries
-                                                        .iter()
-                                                        .filter(|e| e.is_dir && e.expanded)
-                                                        .map(|e| e.path.clone())
-                                                        .collect();
-                                                sidebar_entries = scan_for_sidebar(
-                                                    subsystems.has_notes_mode(),
-                                                    &project_root,
-                                                    sidebar_show_hidden,
-                                                );
-                                                restore_expanded_folders(
-                                                    &mut sidebar_entries,
-                                                    userdir_path,
-                                                    sidebar_show_hidden,
-                                                    &project_session_key(&project_root),
-                                                );
-                                                expand_sidebar_from_set(
-                                                    &mut sidebar_entries,
-                                                    &in_memory_expanded,
-                                                    sidebar_show_hidden,
-                                                );
-                                            }
-                                            if open_file_into(&full_path, &mut docs, use_git()) {
-                                                autoreload.watch(&full_path);
-                                                active_tab = docs.len() - 1;
-                                                remember_recent_file(
-                                                    &mut recent_files,
-                                                    &full_path,
-                                                    userdir_path,
-                                                );
-                                            }
+                                match create_sidebar_entry(&dir, &name, sidebar_new_entry_kind) {
+                                    Ok(full_path) => {
+                                        if subsystems.has_sidebar() && !project_root.is_empty() {
+                                            rescan_sidebar(
+                                                &mut sidebar_entries,
+                                                subsystems.has_notes_mode(),
+                                                &project_root,
+                                                sidebar_show_hidden,
+                                                userdir_path,
+                                            );
                                         }
-                                        Err(e) => {
-                                            info_message = Some((
-                                                format!("Create failed: {e}"),
-                                                Instant::now(),
-                                            ));
+                                        if sidebar_new_entry_kind == NewEntryKind::File
+                                            && open_file_into(&full_path, &mut docs, use_git())
+                                        {
+                                            autoreload.watch(&full_path);
+                                            active_tab = docs.len() - 1;
+                                            remember_recent_file(
+                                                &mut recent_files,
+                                                &full_path,
+                                                userdir_path,
+                                            );
                                         }
+                                    }
+                                    Err(msg) => {
+                                        info_message = Some((msg, Instant::now()));
                                     }
                                 }
                             }
@@ -9189,49 +9188,12 @@ pub fn run(
                                         .ok()
                                     })
                                     .unwrap_or_default();
-                                let mut items: Vec<(String, String, String)> = Vec::new();
-                                let result = msg.get("result");
-                                // result can be an array or {items: [...]}.
-                                let item_arr = result
-                                    .and_then(|r| {
-                                        r.as_array().cloned().or_else(|| {
-                                            r.get("items").and_then(|v| v.as_array()).cloned()
-                                        })
-                                    })
+                                let items = msg
+                                    .get("result")
+                                    .map(|r| completion_items_from_result(r, &prefix_now))
                                     .unwrap_or_default();
-                                for item in item_arr.iter() {
-                                    let label = item
-                                        .get("label")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("")
-                                        .to_string();
-                                    if !prefix_now.is_empty() && !label.starts_with(&prefix_now) {
-                                        continue;
-                                    }
-                                    let detail = item
-                                        .get("detail")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("")
-                                        .to_string();
-                                    let insert_text = item
-                                        .get("insertText")
-                                        .and_then(|v| v.as_str())
-                                        .or_else(|| {
-                                            item.get("textEdit")
-                                                .and_then(|te| te.get("newText"))
-                                                .and_then(|v| v.as_str())
-                                        })
-                                        .unwrap_or(&label)
-                                        .to_string();
-                                    items.push((label, detail, insert_text));
-                                    if items.len() >= 20 {
-                                        break;
-                                    }
-                                }
-                                if !items.is_empty() && !cmdview_active && !palette_active {
-                                    completion.items = items;
-                                    completion.selected = 0;
-                                    completion.visible = true;
+                                if !cmdview_active && !palette_active {
+                                    completion.show(items);
                                 } else {
                                     completion.hide();
                                 }
@@ -11193,7 +11155,9 @@ pub fn run(
                                 break;
                             }
                         }
-                        let nf_indent = (nf_dir_depth + 1) as f64 * style.padding_x * 1.5;
+                        // The project root has no row of its own: its children sit at depth 0.
+                        let nf_depth = if found_dir { nf_dir_depth + 1 } else { 0 };
+                        let nf_indent = nf_depth as f64 * style.padding_x * 1.5;
                         let nf_x = style.padding_x + nf_indent;
                         let nf_y = toolbar_h + dir_header_h + notes_row_h - sidebar_scroll
                             + insert_disp_row as f64 * entry_h;
@@ -13509,7 +13473,8 @@ pub fn run(
                         let popup_y =
                             dv.rect().y + completion.line as f64 * line_h_comp - dv.scroll_y;
                         let item_h = style.font_height + style.padding_y;
-                        let popup_h = item_h * completion.items.len() as f64 + style.padding_y;
+                        let shown_rows = completion.visible_items().count();
+                        let popup_h = item_h * shown_rows as f64 + style.padding_y;
                         // Auto-size the popup to the widest item rather
                         // than a fixed 350px box. Width = max(label +
                         // " " + detail) over visible items, plus padding.
@@ -13519,7 +13484,7 @@ pub fn run(
                         let content_w = completion
                             .items
                             .iter()
-                            .map(|(label, detail, _)| {
+                            .map(|CompletionItem { label, detail, .. }| {
                                 let lw = draw_ctx.font_width(style.font, label);
                                 if detail.is_empty() {
                                     lw
@@ -13541,8 +13506,9 @@ pub fn run(
                             style.divider_size,
                             style.overlay_border(),
                         );
-                        for (i, (label, detail, _)) in completion.items.iter().enumerate() {
-                            let iy = popup_y + style.padding_y / 2.0 + i as f64 * item_h;
+                        for (row, (i, item)) in completion.visible_items().enumerate() {
+                            let CompletionItem { label, detail, .. } = item;
+                            let iy = popup_y + style.padding_y / 2.0 + row as f64 * item_h;
                             if i == completion.selected {
                                 draw_ctx.draw_rect(
                                     popup_x,

@@ -126,7 +126,7 @@ File icons in the sidebar are color-coded by extension (e.g. Rust files in red, 
 
 Right-click a file or folder in the sidebar:
 
-- **New** -- create a file in the selected folder (or the file's folder)
+- **New File** / **New Folder** -- create a file or folder in the selected folder (or the file's folder); right-clicking the empty space below the tree creates it in the project root
 - **Rename** / **Delete** -- file operations (files only)
 - **Copy Path** -- copy absolute path to clipboard
 - **Copy Relative Path** -- copy project-relative path
