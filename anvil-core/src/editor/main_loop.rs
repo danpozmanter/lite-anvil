@@ -109,6 +109,8 @@ fn is_file_write_command(command: &str) -> bool {
 }
 
 use crate::editor::buffer;
+#[cfg(feature = "sdl")]
+use crate::editor::cmdview::{CmdViewMode, paste_into_path_field};
 use crate::editor::config::NativeConfig;
 #[cfg(feature = "sdl")]
 use crate::editor::context_menu::ContextMenu;
@@ -1324,6 +1326,17 @@ pub fn run(
         fn is_unsaved(&self) -> bool {
             matches!(self, Nag::UnsavedChanges { .. })
         }
+        /// Whether this nag answers for the open picker, which then sits below
+        /// the nag bar so the question stays visible.
+        fn holds_cmdview(&self) -> bool {
+            matches!(
+                self,
+                Nag::OverwriteFile { .. }
+                    | Nag::CreateDir { .. }
+                    | Nag::ReloadFromDisk { .. }
+                    | Nag::NoExtension { .. }
+            )
+        }
     }
     let mut nag = Nag::None;
     // A user-requested file open parked while the unsaved-changes nag is
@@ -1487,8 +1500,8 @@ pub fn run(
     #[cfg(feature = "sdl")]
     use crate::editor::cmdview::truncate_left_to_width;
     use crate::editor::cmdview::{
-        CmdViewMode, dir_with_trailing_sep, effective_root, path_suggest,
-        refresh_cmdview_suggestions, remember_recent_file, update_recent,
+        dir_with_trailing_sep, effective_root, path_suggest, refresh_cmdview_suggestions,
+        remember_recent_file, update_recent,
     };
     let mut cmdview_active = false;
     let mut cmdview_mode = CmdViewMode::OpenFile;
@@ -2975,7 +2988,8 @@ pub fn run(
                                             FieldEdit::Replace,
                                             buffer::now_secs(),
                                         );
-                                        cmdview_cursor = insert_clipboard_line(
+                                        cmdview_cursor = paste_into_cmdview(
+                                            cmdview_mode,
                                             &mut cmdview_text,
                                             cmdview_cursor,
                                             &clip,
@@ -5951,6 +5965,50 @@ pub fn run(
                         metadata_fields.clear();
                         redraw = true;
                         continue;
+                    }
+                    // The open picker owns the clicks that land on it, so none
+                    // reaches the document drawn underneath. Middle-click pastes
+                    // the PRIMARY selection into its input, as in any Linux field.
+                    if cmdview_active {
+                        let (window_width, _, _, _) = crate::window::get_window_size();
+                        let r = cmdview_rect(
+                            window_width as f64,
+                            &style,
+                            cmdview_suggestions.len(),
+                            nag.holds_cmdview(),
+                        );
+                        if *x >= r.x && *x <= r.x + r.w && *y >= r.y && *y <= r.y + r.h {
+                            if *button == MouseButton::Middle
+                                && matches!(nag, Nag::None)
+                                && let Some(clip) = crate::window::get_primary_selection_text()
+                            {
+                                cmdview_history.record(
+                                    &cmdview_text,
+                                    cmdview_cursor,
+                                    FieldEdit::Replace,
+                                    buffer::now_secs(),
+                                );
+                                cmdview_cursor = paste_into_cmdview(
+                                    cmdview_mode,
+                                    &mut cmdview_text,
+                                    cmdview_cursor,
+                                    &clip,
+                                );
+                                refresh_cmdview_suggestions(
+                                    cmdview_mode,
+                                    &cmdview_text,
+                                    &project_root,
+                                    &recent_files,
+                                    &recent_projects,
+                                    !single_file_mode,
+                                    &mut cmdview_suggestions,
+                                );
+                                cmdview_selected = 0;
+                                cursor_blink_reset = Instant::now();
+                                redraw = true;
+                            }
+                            continue;
+                        }
                     }
                     cursor_blink_reset = Instant::now();
                     // Any mouse click cancels pending scroll animation so the
@@ -13275,27 +13333,19 @@ pub fn run(
                     // horizontally for anything longer, and the suggestions
                     // list ellipsis-truncates on the LEFT so the filename
                     // (the interesting part of a long path) stays visible.
-                    let cv_w = (width * 0.7).max(500.0).min(width - 20.0);
-                    let cv_x = (width - cv_w) / 2.0;
+                    let crate::editor::types::Rect {
+                        x: cv_x,
+                        y: cv_y,
+                        w: cv_w,
+                        h: cv_h,
+                    } = cmdview_rect(
+                        width,
+                        &style,
+                        cmdview_suggestions.len(),
+                        nag.holds_cmdview(),
+                    );
                     let line_h = style.font_height + style.padding_y;
-                    let max_visible = 15usize;
-                    let visible_count = cmdview_suggestions.len().min(max_visible);
-                    let cv_h = line_h * (visible_count as f64 + 1.0) + style.padding_y * 2.0;
-                    // When a nag is active, push the cmdview down so the
-                    // nag bar stays visible at the top and its key focus
-                    // isn't hidden behind the picker.
-                    let nag_offset = if matches!(
-                        nag,
-                        Nag::OverwriteFile { .. }
-                            | Nag::CreateDir { .. }
-                            | Nag::ReloadFromDisk { .. }
-                            | Nag::NoExtension { .. }
-                    ) {
-                        style.font_height + style.padding_y * 2.0 + style.padding_y
-                    } else {
-                        0.0
-                    };
-                    let cv_y = style.padding_y * 2.0 + nag_offset;
+                    let max_visible = CMDVIEW_MAX_VISIBLE;
 
                     // Border + background.
                     draw_ctx.draw_rect(
@@ -14604,6 +14654,46 @@ fn code_action_disabled_reason(action: &serde_json::Value) -> Option<&str> {
 /// Return the code-action index under a pointer, using the picker's rendered
 /// row geometry. The caller supplies the selected index because it determines
 /// the visible scroll window.
+/// Most suggestion rows the file picker shows at once.
+const CMDVIEW_MAX_VISIBLE: usize = 15;
+
+/// Outer box of the file picker in a window `width` wide listing `suggestions`
+/// rows. `below_nag` lowers it under the nag bar that answers for it.
+fn cmdview_rect(
+    width: f64,
+    style: &StyleContext,
+    suggestions: usize,
+    below_nag: bool,
+) -> crate::editor::types::Rect {
+    // 70% of the window fits common paths; longer input scrolls horizontally.
+    let w = (width * 0.7).max(500.0).min(width - 20.0);
+    let line_h = style.font_height + style.padding_y;
+    let rows = suggestions.min(CMDVIEW_MAX_VISIBLE);
+    let nag_offset = if below_nag {
+        style.font_height + style.padding_y * 3.0
+    } else {
+        0.0
+    };
+    crate::editor::types::Rect {
+        x: (width - w) / 2.0,
+        y: style.padding_y * 2.0 + nag_offset,
+        w,
+        h: line_h * (rows as f64 + 1.0) + style.padding_y * 2.0,
+    }
+}
+
+/// Paste `clip` into the file picker's input at byte offset `cursor`: as a
+/// path in the path modes, otherwise as one line. Returns the new caret.
+fn paste_into_cmdview(mode: CmdViewMode, text: &mut String, cursor: usize, clip: &str) -> usize {
+    if mode.takes_path() {
+        let (pasted, caret) = paste_into_path_field(text, cursor, clip);
+        *text = pasted;
+        caret
+    } else {
+        insert_clipboard_line(text, cursor, clip)
+    }
+}
+
 fn code_action_picker_row_at(
     x: f64,
     y: f64,

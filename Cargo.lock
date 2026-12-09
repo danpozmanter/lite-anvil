@@ -75,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-core"
-version = "2.18.3"
+version = "2.18.4"
 dependencies = [
  "anyhow",
  "bitflags 2.13.0",
@@ -421,7 +421,7 @@ checksum = "68ab91017fe16c622486840e4c83c9a37afeff978bd239b5293d61ece587de66"
 
 [[package]]
 name = "lite-anvil"
-version = "2.18.3"
+version = "2.18.4"
 dependencies = [
  "anvil-core",
  "anyhow",
@@ -473,7 +473,7 @@ dependencies = [
 
 [[package]]
 name = "nano-anvil"
-version = "2.18.3"
+version = "2.18.4"
 dependencies = [
  "anvil-core",
  "anyhow",
@@ -482,7 +482,7 @@ dependencies = [
 
 [[package]]
 name = "note-anvil"
-version = "2.18.3"
+version = "2.18.4"
 dependencies = [
  "anvil-core",
  "anyhow",

@@ -1124,21 +1124,73 @@ pub(crate) fn lsp_inlay_hint_request(
     })
 }
 
-/// Convert a file path to a file:// URI.
+/// Convert a file path to a file:// URI, percent-encoding every byte outside
+/// the RFC 3986 unreserved set, `/`, and `:`.
 pub(crate) fn path_to_uri(path: &str) -> String {
-    let abs = if path.starts_with('/') {
+    let abs = if std::path::Path::new(path).is_absolute() || path.starts_with('/') {
         path.to_string()
     } else {
         std::env::current_dir()
             .map(|d| d.join(path).to_string_lossy().to_string())
             .unwrap_or_else(|_| path.to_string())
     };
-    format!("file://{abs}")
+    // Windows paths use `\` and start with a drive letter; a URI path uses `/`
+    // and always starts with one.
+    let abs = if cfg!(windows) {
+        abs.replace('\\', "/")
+    } else {
+        abs
+    };
+    let mut uri = String::with_capacity(abs.len() + 8);
+    uri.push_str("file://");
+    if !abs.starts_with('/') {
+        uri.push('/');
+    }
+    for b in abs.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/' | b':') {
+            uri.push(char::from(b));
+        } else {
+            uri.push_str(&format!("%{b:02X}"));
+        }
+    }
+    uri
 }
 
-/// Extract a file path from a file:// URI.
+/// Extract a file path from a file:// URI, decoding percent-escapes. A URI of
+/// any other scheme is returned unchanged.
 pub(crate) fn uri_to_path(uri: &str) -> String {
-    uri.strip_prefix("file://").unwrap_or(uri).to_string()
+    let Some(rest) = uri.strip_prefix("file://") else {
+        return uri.to_string();
+    };
+    // The authority before the path is empty or `localhost` for local files.
+    let encoded = rest.strip_prefix("localhost").unwrap_or(rest);
+    let bytes = encoded.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let escaped = (bytes[i] == b'%')
+            .then(|| encoded.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match escaped {
+            Some(b) => {
+                decoded.push(b);
+                i += 3;
+            }
+            None => {
+                decoded.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    let path = String::from_utf8_lossy(&decoded).into_owned();
+    // `/C:/dir` names drive C: on Windows; the leading slash is URI syntax.
+    let drive = path.as_bytes();
+    if drive.len() >= 3 && drive[0] == b'/' && drive[1].is_ascii_alphabetic() && drive[2] == b':' {
+        path[1..].to_string()
+    } else {
+        path
+    }
 }
 
 #[cfg(test)]
@@ -1893,6 +1945,43 @@ mod tests {
     #[test]
     fn uri_to_path_strips_scheme() {
         assert_eq!(uri_to_path("file:///usr/src/main.rs"), "/usr/src/main.rs");
+    }
+
+    #[test]
+    fn uri_to_path_decodes_percent_escapes() {
+        assert_eq!(
+            uri_to_path("file:///home/me/my%20dir/caf%C3%A9.rs"),
+            "/home/me/my dir/café.rs"
+        );
+    }
+
+    #[test]
+    fn uri_to_path_keeps_a_stray_percent() {
+        assert_eq!(uri_to_path("file:///a/100%/b%zz"), "/a/100%/b%zz");
+    }
+
+    #[test]
+    fn uri_to_path_drops_localhost_authority() {
+        assert_eq!(uri_to_path("file://localhost/etc/hosts"), "/etc/hosts");
+    }
+
+    #[test]
+    fn uri_to_path_strips_slash_before_windows_drive() {
+        assert_eq!(uri_to_path("file:///C:/src/main.rs"), "C:/src/main.rs");
+    }
+
+    #[test]
+    fn path_to_uri_encodes_spaces_and_percent() {
+        assert_eq!(
+            path_to_uri("/home/me/my dir/50%.rs"),
+            "file:///home/me/my%20dir/50%25.rs"
+        );
+    }
+
+    #[test]
+    fn path_uri_round_trip_with_reserved_characters() {
+        let p = "/srv/a b/#1 [x]/naïve%41.rs";
+        assert_eq!(uri_to_path(&path_to_uri(p)), p);
     }
 
     #[test]

@@ -1,5 +1,11 @@
 # Change Log
 
+## [2.18.4] - 2026-12-08 - Paste paths into the file picker.
+
+* Pasting an absolute or `~` path into Open File, Open Folder, Save As, or Rename replaces the field. A relative path is inserted at the cursor. `file://` URIs paste as paths.
+* Middle-click pastes into the file picker. Clicks on the picker no longer reach the document behind it.
+* Language server diagnostics, go to definition, and references work for paths containing spaces.
+
 ## [2.18.3] - 2026-12-02 - Indentation fixes.
 
 * A file's indent width comes from the step between its lines' indentation, so a handful of lines at a stray depth no longer turn a 4-space Gossamer, Rust, or Python file into a 2-space one, and the next block you open indents with 4.

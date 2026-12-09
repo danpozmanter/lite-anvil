@@ -24,6 +24,44 @@ pub(crate) enum CmdViewMode {
     LspRename,
 }
 
+impl CmdViewMode {
+    /// Whether the input holds a filesystem path rather than a filter or a symbol name.
+    pub(crate) fn takes_path(self) -> bool {
+        match self {
+            CmdViewMode::OpenFile
+            | CmdViewMode::OpenFolder
+            | CmdViewMode::SaveAs
+            | CmdViewMode::Rename => true,
+            CmdViewMode::OpenRecent | CmdViewMode::LspRename => false,
+        }
+    }
+}
+
+/// Field text and caret after pasting `clip` into a path input at byte offset
+/// `cursor`. Only the first non-blank line of the clipboard is used, without
+/// its surrounding whitespace. A path that names a location on its own (rooted,
+/// `~`-relative, or a `file://` URI) replaces the pre-filled directory; a
+/// relative fragment is inserted at the caret, continuing the path typed so far.
+pub(crate) fn paste_into_path_field(text: &str, cursor: usize, clip: &str) -> (String, usize) {
+    let line = clip
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or_default();
+    let pasted = if line.starts_with("file://") {
+        crate::editor::lsp_client::uri_to_path(line)
+    } else {
+        line.to_string()
+    };
+    if pasted.starts_with('~') || Path::new(&pasted).has_root() {
+        let caret = pasted.len();
+        return (pasted, caret);
+    }
+    let mut out = text.to_string();
+    out.insert_str(cursor, &pasted);
+    (out, cursor + pasted.len())
+}
+
 /// Shrink `text` from the LEFT until it fits inside `max_w` pixels,
 /// prefixing the result with `…` when truncated. Used for the file
 /// picker's suggestion list so the filename (the meaningful tail of a
@@ -260,6 +298,66 @@ pub(crate) fn path_suggest(text: &str, project_root: &str, dirs_only: bool) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pasted_absolute_path_replaces_prefilled_directory() {
+        let text = "/home/me/proj/";
+        let (out, caret) = paste_into_path_field(text, text.len(), "/etc/hosts");
+        assert_eq!(out, "/etc/hosts");
+        assert_eq!(caret, out.len());
+    }
+
+    #[test]
+    fn pasted_home_path_replaces_prefilled_directory() {
+        let (out, caret) = paste_into_path_field("/home/me/proj/", 14, "~/notes/todo.md");
+        assert_eq!(out, "~/notes/todo.md");
+        assert_eq!(caret, out.len());
+    }
+
+    #[test]
+    fn pasted_relative_fragment_continues_the_typed_path() {
+        let text = "/home/me/proj/";
+        let (out, caret) = paste_into_path_field(text, text.len(), "src/main.rs");
+        assert_eq!(out, "/home/me/proj/src/main.rs");
+        assert_eq!(caret, out.len());
+    }
+
+    #[test]
+    fn pasted_fragment_lands_at_the_caret() {
+        let (out, caret) = paste_into_path_field("/a/c", 3, "b/");
+        assert_eq!(out, "/a/b/c");
+        assert_eq!(caret, 5);
+    }
+
+    #[test]
+    fn pasted_path_drops_surrounding_whitespace_and_later_lines() {
+        let (out, _) = paste_into_path_field("/x/", 3, "  \n  /etc/hosts  \n/etc/passwd\n");
+        assert_eq!(out, "/etc/hosts");
+    }
+
+    #[test]
+    fn pasted_file_uri_becomes_its_decoded_path() {
+        let (out, caret) = paste_into_path_field("/x/", 3, "file:///home/me/my%20dir/a.rs");
+        assert_eq!(out, "/home/me/my dir/a.rs");
+        assert_eq!(caret, out.len());
+    }
+
+    #[test]
+    fn blank_clipboard_leaves_the_field_unchanged() {
+        let (out, caret) = paste_into_path_field("/x/", 3, " \n\t");
+        assert_eq!(out, "/x/");
+        assert_eq!(caret, 3);
+    }
+
+    #[test]
+    fn only_path_modes_take_paths() {
+        assert!(CmdViewMode::OpenFile.takes_path());
+        assert!(CmdViewMode::OpenFolder.takes_path());
+        assert!(CmdViewMode::SaveAs.takes_path());
+        assert!(CmdViewMode::Rename.takes_path());
+        assert!(!CmdViewMode::OpenRecent.takes_path());
+        assert!(!CmdViewMode::LspRename.takes_path());
+    }
 
     #[test]
     fn dir_with_trailing_sep_strips_both_slashes() {

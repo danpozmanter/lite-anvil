@@ -4,6 +4,7 @@ use crate::editor::buffer;
 use crate::editor::event::{EditorEvent, EventResult};
 #[cfg(feature = "sdl")]
 use crate::editor::lsp_client::InlayHint;
+#[cfg(feature = "sdl")]
 use crate::editor::relex;
 use crate::editor::style_ctx::StyleContext;
 #[cfg(feature = "sdl")]
