@@ -1648,15 +1648,17 @@ pub fn run(
             return Vec::new();
         }
         // Porcelain format: blocks of header lines followed by a tab-prefixed
-        // source line. Each block starts with a 40-char hash. We collect
-        // author + author-time for each block, then build a compact summary.
+        // source line. Each block starts with the full commit hash: 40 hex
+        // chars in a SHA-1 repo, 64 in a SHA-256 repo. We collect author +
+        // author-time for each block, then build a compact summary.
         let text = String::from_utf8_lossy(&output.stdout);
         let mut result: Vec<String> = Vec::new();
         let mut hash = String::new();
         let mut author = String::new();
         let mut date = String::new();
         for line in text.lines() {
-            // Block header: 40-char hash followed by line numbers.
+            // Block header: commit hash followed by line numbers. Matching the
+            // first 40 hex chars covers both SHA-1 and SHA-256 hashes.
             if line.len() >= 40 && line.chars().take(40).all(|c| c.is_ascii_hexdigit()) {
                 hash = line[..8].to_string();
             } else if let Some(a) = line.strip_prefix("author ") {
