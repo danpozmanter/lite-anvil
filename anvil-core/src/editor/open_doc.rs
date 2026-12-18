@@ -794,6 +794,18 @@ impl OpenDoc {
         self.refresh_indent();
     }
 
+    /// Whether the markdown preview toggle accepts this document: a markdown
+    /// file, or an untitled buffer. An untitled buffer has no extension to
+    /// judge it by, so it is always allowed — the preview parses the buffer's
+    /// text, not a file on disk.
+    pub(crate) fn supports_markdown_preview(&self) -> bool {
+        self.path.is_empty()
+            || self.path.ends_with(".md")
+            || self.path.ends_with(".markdown")
+            || self.name.ends_with(".md")
+            || self.name.ends_with(".markdown")
+    }
+
     /// Resolve the indent style and width again from the path and the text the
     /// buffer holds now, after something other than typing replaced that text:
     /// a formatter's edits, a reload from disk, restored unsaved text, or a new name.
@@ -1265,6 +1277,22 @@ mod tests {
             buffer::with_buffer(buf_id, |_| Ok(())).is_err(),
             "Vec::remove of a tab must reclaim its buffer"
         );
+    }
+
+    #[test]
+    fn markdown_preview_accepts_markdown_files_and_untitled_buffers() {
+        let buf_id = buffer::insert_buffer(buffer::default_buffer_state());
+        let mut doc = OpenDoc::untitled(buf_id, 1, 0);
+        assert!(
+            doc.supports_markdown_preview(),
+            "an unsaved buffer must accept the markdown preview"
+        );
+        doc.set_path("/p/notes.md");
+        assert!(doc.supports_markdown_preview());
+        doc.set_path("/p/notes.markdown");
+        assert!(doc.supports_markdown_preview());
+        doc.set_path("/p/notes.txt");
+        assert!(!doc.supports_markdown_preview());
     }
 
     fn doc_text(doc: &OpenDoc) -> Vec<String> {

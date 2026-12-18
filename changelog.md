@@ -1,5 +1,9 @@
 # Change Log
 
+## [2.18.6] - 2026-12-17 - Markdown preview from an unsaved buffer.
+
+* Toggle Markdown Preview works in an untitled buffer. The pane renders the buffer's text and follows each edit, as it does for a saved markdown file.
+
 ## [2.18.5] - 2026-12-09 - New Folder in the sidebar, complete and sorted completions.
 
 * The sidebar right-click menu offers New File and New Folder. Right-clicking the empty space below the tree offers both for the project root. A name with slashes, such as `src/util`, creates the nested folders.

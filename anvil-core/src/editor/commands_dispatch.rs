@@ -729,11 +729,7 @@ match cmd.as_str() {
 }
 "core:toggle-markdown-preview" => {
     if let Some(doc) = docs.get_mut(active_tab) {
-        let is_md = doc.path.ends_with(".md")
-            || doc.path.ends_with(".markdown")
-            || doc.name.ends_with(".md")
-            || doc.name.ends_with(".markdown");
-        if is_md {
+        if doc.supports_markdown_preview() {
             doc.preview.enabled = !doc.preview.enabled;
             // Keyboard focus starts (and returns) on the editor side.
             doc.preview.focused = false;
