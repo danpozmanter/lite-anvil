@@ -783,6 +783,14 @@ impl OpenDoc {
         }
     }
 
+    /// A new, unmodified untitled document.
+    pub(crate) fn empty() -> Self {
+        let state = buffer::default_buffer_state();
+        let change_id = state.change_id;
+        let signature = buffer::content_signature(&state.lines);
+        Self::untitled(buffer::insert_buffer(state), change_id, signature)
+    }
+
     /// Point the document at `path` (after a save-as or rename), refreshing its
     /// tab name and, since the language may change with the name, its indent.
     pub(crate) fn set_path(&mut self, path: &str) {

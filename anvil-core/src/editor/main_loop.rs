@@ -1042,10 +1042,7 @@ pub fn run(
 
     // Nano-Anvil: always ensure exactly one document (blank if no CLI file).
     if single_file_mode && docs.is_empty() {
-        let buf_state = buffer::default_buffer_state();
-        let initial_change_id = buf_state.change_id;
-        let buf_id = buffer::insert_buffer(buf_state);
-        docs.push(OpenDoc::untitled(buf_id, initial_change_id, 0));
+        docs.push(OpenDoc::empty());
     }
 
     // Sidebar state.
@@ -1341,12 +1338,9 @@ pub fn run(
     enum Nag {
         #[default]
         None,
-        /// "FOO has unsaved changes, close/quit anyway?" — `tab_to_close`
-        /// is `Some(i)` to close that tab on Yes, `None` to quit.
-        UnsavedChanges {
-            message: String,
-            tab_to_close: Option<usize>,
-        },
+        /// "FOO has unsaved changes, close/open/quit anyway?" - `then` is
+        /// what Yes carries out.
+        UnsavedChanges { message: String, then: AfterDiscard },
         /// "File changed on disk, reload?" — applies to the doc at `path`.
         ReloadFromDisk { path: String },
         /// "Directory does not exist: PARENT. Create it and save?" — on
@@ -1390,11 +1384,6 @@ pub fn run(
         }
     }
     let mut nag = Nag::None;
-    // A user-requested file open parked while the unsaved-changes nag is
-    // up: the path (and optional goto-line) to open once the user
-    // confirms. Only interactive open paths set this, so session restore
-    // and LSP auto-open keep opening without prompting.
-    let mut pending_open: Option<(String, Option<usize>)> = None;
     // Set by the KeyDown-side nag handlers so the immediately-following
     // SDL_TEXTINPUT event (which fires on every printable keystroke,
     // including Y / N) doesn't leak into the active document.
@@ -1551,12 +1540,13 @@ pub fn run(
     #[cfg(feature = "sdl")]
     use crate::editor::cmdview::truncate_left_to_width;
     use crate::editor::cmdview::{
-        dir_with_trailing_sep, effective_root, path_suggest, refresh_cmdview_suggestions,
-        remember_recent_file, update_recent,
+        CompletedField, dir_with_trailing_sep, effective_root, path_suggest,
+        refresh_cmdview_suggestions, remember_recent_file, update_recent,
     };
     let mut cmdview_active = false;
     let mut cmdview_mode = CmdViewMode::OpenFile;
     let mut cmdview_text = String::new();
+    let mut cmdview_completion: Option<CompletedField> = None;
     // Byte position of the input caret within cmdview_text. Always lands on a UTF-8 boundary.
     let mut cmdview_cursor: usize = 0;
     let mut cmdview_suggestions: Vec<String> = Vec::new();
@@ -2305,7 +2295,7 @@ pub fn run(
             if docs.iter().any(doc_is_modified) {
                 nag = Nag::UnsavedChanges {
                     message: nag_msg_quit(&docs),
-                    tab_to_close: None,
+                    then: AfterDiscard::Quit,
                 };
                 redraw = true;
             } else {
@@ -2377,7 +2367,7 @@ pub fn run(
                     if single_file_mode && docs.iter().any(doc_is_modified) {
                         nag = Nag::UnsavedChanges {
                             message: nag_msg_quit(&docs),
-                            tab_to_close: None,
+                            then: AfterDiscard::Quit,
                         };
                         redraw = true;
                     } else {
@@ -3130,19 +3120,9 @@ pub fn run(
                                             // the current doc outright), so warn
                                             // first, the same way quitting does.
                                             if docs.iter().any(doc_is_modified) {
-                                                pending_open = Some((actual.clone(), line));
-                                                nag = Nag::UnsavedChanges {
-                                                    message: nag_msg_open(&docs),
-                                                    tab_to_close: None,
-                                                };
+                                                nag = Nag::UnsavedChanges { message: nag_msg_open(&docs), then: AfterDiscard::Open(OpenRequest::File { path: actual.clone(), line }) };
                                                 redraw = true;
                                                 continue;
-                                            }
-                                            if single_file_mode {
-                                                // Replace current doc.
-                                                for d in &docs { autoreload.unwatch(&d.path); }
-                                                docs.clear();
-                                                active_tab = 0;
                                             }
                                             match check_file_size_limit(
                                                 &actual,
@@ -3191,7 +3171,7 @@ pub fn run(
                                         if p.is_dir() {
                                             // Check for unsaved changes before switching.
                                             if docs.iter().any(doc_is_modified) {
-                                                nag = Nag::UnsavedChanges { message: nag_msg_quit(&docs), tab_to_close: None };
+                                                nag = Nag::UnsavedChanges { message: nag_msg_quit(&docs), then: AfterDiscard::Quit };
                                             } else {
                                                 if subsystems.has_sidebar() && !config.read_only {
                                                     save_project_session(
@@ -3261,22 +3241,14 @@ pub fn run(
                                         cmdview_active = false;
                                         if p.is_file() {
                                             if docs.iter().any(doc_is_modified) {
-                                                pending_open = Some((path.clone(), None));
-                                                nag = Nag::UnsavedChanges {
-                                                    message: nag_msg_open(&docs),
-                                                    tab_to_close: None,
-                                                };
+                                                nag = Nag::UnsavedChanges { message: nag_msg_open(&docs), then: AfterDiscard::Open(OpenRequest::File { path: path.clone(), line: None }) };
                                                 redraw = true;
                                                 continue;
                                             }
-                                            if open_file_into(&path, &mut docs, use_git()) {
-                                                active_tab = docs.len() - 1;
-                                                autoreload.watch(&path);
-                                                remember_recent_file(&mut recent_files, &path, userdir_path);
-                                            }
+                                            open_and_show(&path, &mut docs, &mut active_tab, &mut autoreload, &mut recent_files, userdir_path);
                                         } else if p.is_dir() {
                                             if docs.iter().any(doc_is_modified) {
-                                                nag = Nag::UnsavedChanges { message: nag_msg_quit(&docs), tab_to_close: None };
+                                                nag = Nag::UnsavedChanges { message: nag_msg_quit(&docs), then: AfterDiscard::Quit };
                                             } else {
                                                 if subsystems.has_sidebar() && !config.read_only {
                                                     save_project_session(
@@ -4699,61 +4671,51 @@ pub fn run(
                     }
 
                     // Nag view intercepts keys when active; dismiss any overlay.
-                    if let Nag::UnsavedChanges { tab_to_close, .. } = &nag {
-                        let tab_to_close = *tab_to_close;
+                    if nag.is_unsaved() {
                         cmdview_active = false;
                         palette_active = false;
                         eat_next_text_input = true;
                         match key.as_str() {
                             "y" | "Y" | "return" | "keypad enter" => {
                                 // Yes: discard unsaved changes and proceed.
-                                if let Some(idx) = tab_to_close
-                                    && idx < docs.len()
-                                {
-                                    close_tab(
-                                        &mut docs,
-                                        idx,
-                                        &mut active_tab,
-                                        &mut autoreload,
-                                        &mut closed_tabs,
-                                    );
-                                } else if let Some((path, goto_line)) = pending_open.take() {
-                                    // The nag came from a parked file open:
-                                    // complete it now, discarding the unsaved
-                                    // state the user just confirmed away.
-                                    if single_file_mode {
-                                        for d in &docs {
-                                            autoreload.unwatch(&d.path);
-                                        }
-                                        docs.clear();
-                                        active_tab = 0;
-                                    }
-                                    if open_file_into(&path, &mut docs, use_git()) {
-                                        active_tab = docs.len() - 1;
-                                        autoreload.watch(&path);
-                                        remember_recent_file(
-                                            &mut recent_files,
-                                            &path,
-                                            userdir_path,
+                                match std::mem::take(&mut nag) {
+                                    Nag::UnsavedChanges {
+                                        then: AfterDiscard::CloseTab(idx),
+                                        ..
+                                    } if idx < docs.len() => {
+                                        close_tab(
+                                            &mut docs,
+                                            idx,
+                                            &mut active_tab,
+                                            &mut autoreload,
+                                            &mut closed_tabs,
                                         );
-                                        if let Some(ln) = goto_line {
-                                            scroll_new_doc_to_line(
-                                                &mut docs,
-                                                ln,
-                                                style.code_font_height * 1.2,
-                                            );
-                                        }
                                     }
-                                } else {
-                                    quit = true;
+                                    Nag::UnsavedChanges {
+                                        then: AfterDiscard::Quit,
+                                        ..
+                                    } => quit = true,
+                                    Nag::UnsavedChanges {
+                                        then: AfterDiscard::Open(request),
+                                        ..
+                                    } => {
+                                        carry_out_open(
+                                            request,
+                                            &mut docs,
+                                            &mut active_tab,
+                                            &mut autoreload,
+                                            &mut recent_files,
+                                            userdir_path,
+                                            style.code_font_height * 1.2,
+                                        );
+                                    }
+                                    _ => {}
                                 }
-                                nag = Nag::None;
                                 redraw = true;
                                 continue;
                             }
                             "n" | "N" | "escape" => {
                                 // No / Cancel: leave everything as-is.
-                                pending_open = None;
                                 nag = Nag::None;
                                 redraw = true;
                                 continue;
@@ -4890,23 +4852,24 @@ pub fn run(
                                     if cmd.starts_with('/') && std::path::Path::new(&cmd).is_file()
                                     {
                                         if docs.iter().any(doc_is_modified) {
-                                            pending_open = Some((cmd.clone(), None));
                                             nag = Nag::UnsavedChanges {
                                                 message: nag_msg_open(&docs),
-                                                tab_to_close: None,
+                                                then: AfterDiscard::Open(OpenRequest::File {
+                                                    path: cmd.clone(),
+                                                    line: None,
+                                                }),
                                             };
                                             redraw = true;
                                             continue;
                                         }
-                                        if open_file_into(&cmd, &mut docs, use_git()) {
-                                            active_tab = docs.len() - 1;
-                                            autoreload.watch(&cmd);
-                                            remember_recent_file(
-                                                &mut recent_files,
-                                                &cmd,
-                                                userdir_path,
-                                            );
-                                        }
+                                        open_and_show(
+                                            &cmd,
+                                            &mut docs,
+                                            &mut active_tab,
+                                            &mut autoreload,
+                                            &mut recent_files,
+                                            userdir_path,
+                                        );
                                         redraw = true;
                                         continue;
                                     }
@@ -5590,16 +5553,21 @@ pub fn run(
                             || cmdview_mode == CmdViewMode::Rename)
                     {
                         let prev_text = cmdview_text.clone();
-                        cmdview_history.record(
-                            &cmdview_text,
-                            cmdview_cursor,
-                            FieldEdit::Insert,
-                            buffer::now_secs(),
-                        );
-                        // Insert at the caret rather than appending so left/right/home/end
-                        // editing is preserved while typing.
-                        cmdview_text.insert_str(cmdview_cursor, text);
-                        cmdview_cursor += text.len();
+                        let types_over = cmdview_completion
+                            .as_mut()
+                            .is_some_and(|c| c.type_over(&cmdview_text, cmdview_cursor, text));
+                        if !types_over {
+                            cmdview_history.record(
+                                &cmdview_text,
+                                cmdview_cursor,
+                                FieldEdit::Insert,
+                                buffer::now_secs(),
+                            );
+                            // Insert at the caret rather than appending so left/right/home/end
+                            // editing is preserved while typing.
+                            cmdview_text.insert_str(cmdview_cursor, text);
+                            cmdview_cursor += text.len();
+                        }
                         let dirs_only = cmdview_mode == CmdViewMode::OpenFolder;
                         if cmdview_mode == CmdViewMode::OpenRecent {
                             let query = cmdview_text.to_lowercase();
@@ -5650,6 +5618,8 @@ pub fn run(
                         {
                             let suggestion = &cmdview_suggestions[0];
                             if suggestion.starts_with(&cmdview_text) {
+                                cmdview_completion =
+                                    Some(CompletedField::new(suggestion, cmdview_text.len()));
                                 cmdview_text = suggestion.clone();
                                 cmdview_cursor = cmdview_text.len();
                             }
@@ -6127,14 +6097,9 @@ pub fn run(
                         }
                     }
                     // Nag bar button click handling.
-                    if let Nag::UnsavedChanges {
-                        message,
-                        tab_to_close,
-                    } = &nag
-                    {
+                    if let Nag::UnsavedChanges { message, .. } = &nag {
                         if *button == MouseButton::Left {
                             let message = message.clone();
-                            let tab_to_close = *tab_to_close;
                             use crate::editor::view::DrawContext as _;
                             let bar_h = style.font_height + style.padding_y * 2.0;
                             if *y < bar_h {
@@ -6146,50 +6111,41 @@ pub fn run(
                                     if *x >= bx && *x <= bx + lw {
                                         if i == 0 {
                                             // Yes: discard unsaved changes and proceed.
-                                            if let Some(idx) = tab_to_close
-                                                && idx < docs.len()
-                                            {
-                                                close_tab(
-                                                    &mut docs,
-                                                    idx,
-                                                    &mut active_tab,
-                                                    &mut autoreload,
-                                                    &mut closed_tabs,
-                                                );
-                                            } else if let Some((path, goto_line)) =
-                                                pending_open.take()
-                                            {
-                                                // The nag came from a parked file
-                                                // open: complete it now.
-                                                if single_file_mode {
-                                                    for d in &docs {
-                                                        autoreload.unwatch(&d.path);
-                                                    }
-                                                    docs.clear();
-                                                    active_tab = 0;
-                                                }
-                                                if open_file_into(&path, &mut docs, use_git()) {
-                                                    active_tab = docs.len() - 1;
-                                                    autoreload.watch(&path);
-                                                    remember_recent_file(
-                                                        &mut recent_files,
-                                                        &path,
-                                                        userdir_path,
+                                            match std::mem::take(&mut nag) {
+                                                Nag::UnsavedChanges {
+                                                    then: AfterDiscard::CloseTab(idx),
+                                                    ..
+                                                } if idx < docs.len() => {
+                                                    close_tab(
+                                                        &mut docs,
+                                                        idx,
+                                                        &mut active_tab,
+                                                        &mut autoreload,
+                                                        &mut closed_tabs,
                                                     );
-                                                    if let Some(ln) = goto_line {
-                                                        scroll_new_doc_to_line(
-                                                            &mut docs,
-                                                            ln,
-                                                            style.code_font_height * 1.2,
-                                                        );
-                                                    }
                                                 }
-                                            } else {
-                                                quit = true;
+                                                Nag::UnsavedChanges {
+                                                    then: AfterDiscard::Quit,
+                                                    ..
+                                                } => quit = true,
+                                                Nag::UnsavedChanges {
+                                                    then: AfterDiscard::Open(request),
+                                                    ..
+                                                } => {
+                                                    carry_out_open(
+                                                        request,
+                                                        &mut docs,
+                                                        &mut active_tab,
+                                                        &mut autoreload,
+                                                        &mut recent_files,
+                                                        userdir_path,
+                                                        style.code_font_height * 1.2,
+                                                    );
+                                                }
+                                                _ => {}
                                             }
                                         }
                                         // No (i == 1): just dismiss the nag.
-                                        pending_open = None;
                                         nag = Nag::None;
                                         #[allow(unused_assignments)]
                                         {
@@ -6885,10 +6841,12 @@ pub fn run(
                                 if let Some(idx) = already {
                                     active_tab = idx;
                                 } else if docs.iter().any(doc_is_modified) {
-                                    pending_open = Some((entry_path.clone(), None));
                                     nag = Nag::UnsavedChanges {
                                         message: nag_msg_open(&docs),
-                                        tab_to_close: None,
+                                        then: AfterDiscard::Open(OpenRequest::File {
+                                            path: entry_path.clone(),
+                                            line: None,
+                                        }),
                                     };
                                     redraw = true;
                                     continue;
@@ -7079,7 +7037,7 @@ pub fn run(
                                     if doc_is_modified(doc) {
                                         nag = Nag::UnsavedChanges {
                                             message: nag_msg_close(&doc.name),
-                                            tab_to_close: Some(i),
+                                            then: AfterDiscard::CloseTab(i),
                                         };
                                     } else {
                                         close_tab(
@@ -8554,9 +8512,21 @@ pub fn run(
             // Always redraw while a load is active so the progress bar animates.
             redraw = true;
             let finished = job.handle.as_ref().map(|h| h.is_finished()).unwrap_or(true);
-            if finished {
+            // A prompt on screen is answered first, so the loaded file never
+            // replaces a document the prompt is about.
+            if finished && !(single_file_mode && !matches!(nag, Nag::None)) {
                 let mut j = load_job.take().unwrap();
                 match j.handle.take().unwrap().join() {
+                    // The document on screen was edited while the file loaded.
+                    Ok(Ok(_)) if single_file_mode && docs.iter().any(doc_is_modified) => {
+                        nag = Nag::UnsavedChanges {
+                            message: nag_msg_open(&docs),
+                            then: AfterDiscard::Open(OpenRequest::File {
+                                path: j.path,
+                                line: None,
+                            }),
+                        };
+                    }
                     Ok(Ok(state)) => {
                         let (indent_type, indent_size) =
                             crate::editor::open_doc::resolve_indent(&j.path, &state.lines);
@@ -8591,7 +8561,7 @@ pub fn run(
                             preview: crate::editor::markdown_preview::MarkdownPreviewState::default(
                             ),
                         });
-                        active_tab = docs.len() - 1;
+                        show_newest_doc(&mut docs, &mut active_tab, &mut autoreload);
                         autoreload.watch(&j.path);
                         remember_recent_file(&mut recent_files, &j.path, userdir_path);
                     }
@@ -9272,37 +9242,37 @@ pub fn run(
                                         + 1;
                                     let target_path = uri_to_path(target_uri);
                                     if !target_path.is_empty() {
-                                        // Open or switch to file.
-                                        let existing =
-                                            docs.iter().position(|d| d.path == target_path);
-                                        let tab_idx = if let Some(idx) = existing {
-                                            idx
-                                        } else {
-                                            open_file_into(&target_path, &mut docs, use_git());
-                                            autoreload.watch(&target_path);
-                                            remember_recent_file(
-                                                &mut recent_files,
-                                                &target_path,
-                                                userdir_path,
+                                        if let Some(idx) =
+                                            docs.iter().position(|d| d.path == target_path)
+                                        {
+                                            active_tab = idx;
+                                            place_cursor_at_lsp_position(
+                                                &docs[idx],
+                                                target_line,
+                                                target_col,
                                             );
-                                            docs.len() - 1
-                                        };
-                                        active_tab = tab_idx;
-                                        // Set cursor to target position.
-                                        if let Some(doc) = docs.get(active_tab) {
-                                            if let Some(buf_id) = doc.view.buffer_id {
-                                                let _ = buffer::with_buffer_mut(buf_id, |b| {
-                                                    let line =
-                                                        target_line.min(b.lines.len()).max(1);
-                                                    // The server's character is a UTF-16
-                                                    // unit; the editor's columns count chars.
-                                                    let col = crate::editor::utf16::char_col(
-                                                        b.lines[line - 1].trim_end_matches('\n'),
-                                                        target_col.saturating_sub(1),
-                                                    ) + 1;
-                                                    b.selections = vec![line, col, line, col];
-                                                    Ok(())
-                                                });
+                                        } else {
+                                            let request = OpenRequest::LspLocation {
+                                                path: target_path,
+                                                line: target_line,
+                                                utf16_col: target_col,
+                                            };
+                                            if single_file_mode && docs.iter().any(doc_is_modified)
+                                            {
+                                                nag = Nag::UnsavedChanges {
+                                                    message: nag_msg_open(&docs),
+                                                    then: AfterDiscard::Open(request),
+                                                };
+                                            } else {
+                                                carry_out_open(
+                                                    request,
+                                                    &mut docs,
+                                                    &mut active_tab,
+                                                    &mut autoreload,
+                                                    &mut recent_files,
+                                                    userdir_path,
+                                                    style.code_font_height * 1.2,
+                                                );
                                             }
                                         }
                                     }
@@ -9543,35 +9513,37 @@ pub fn run(
                                         + 1;
                                     let target_path = uri_to_path(target_uri);
                                     if !target_path.is_empty() {
-                                        let existing =
-                                            docs.iter().position(|d| d.path == target_path);
-                                        let tab_idx = if let Some(idx) = existing {
-                                            idx
-                                        } else {
-                                            open_file_into(&target_path, &mut docs, use_git());
-                                            autoreload.watch(&target_path);
-                                            remember_recent_file(
-                                                &mut recent_files,
-                                                &target_path,
-                                                userdir_path,
+                                        if let Some(idx) =
+                                            docs.iter().position(|d| d.path == target_path)
+                                        {
+                                            active_tab = idx;
+                                            place_cursor_at_lsp_position(
+                                                &docs[idx],
+                                                target_line,
+                                                target_col,
                                             );
-                                            docs.len() - 1
-                                        };
-                                        active_tab = tab_idx;
-                                        if let Some(doc) = docs.get(active_tab) {
-                                            if let Some(buf_id) = doc.view.buffer_id {
-                                                let _ = buffer::with_buffer_mut(buf_id, |b| {
-                                                    let line =
-                                                        target_line.min(b.lines.len()).max(1);
-                                                    // The server's character is a UTF-16
-                                                    // unit; the editor's columns count chars.
-                                                    let col = crate::editor::utf16::char_col(
-                                                        b.lines[line - 1].trim_end_matches('\n'),
-                                                        target_col.saturating_sub(1),
-                                                    ) + 1;
-                                                    b.selections = vec![line, col, line, col];
-                                                    Ok(())
-                                                });
+                                        } else {
+                                            let request = OpenRequest::LspLocation {
+                                                path: target_path,
+                                                line: target_line,
+                                                utf16_col: target_col,
+                                            };
+                                            if single_file_mode && docs.iter().any(doc_is_modified)
+                                            {
+                                                nag = Nag::UnsavedChanges {
+                                                    message: nag_msg_open(&docs),
+                                                    then: AfterDiscard::Open(request),
+                                                };
+                                            } else {
+                                                carry_out_open(
+                                                    request,
+                                                    &mut docs,
+                                                    &mut active_tab,
+                                                    &mut autoreload,
+                                                    &mut recent_files,
+                                                    userdir_path,
+                                                    style.code_font_height * 1.2,
+                                                );
                                             }
                                         }
                                     }
@@ -14071,6 +14043,127 @@ fn close_tab(
     *active_tab = (*active_tab).min(docs.len().saturating_sub(1));
 }
 
+/// Close the tabs at `targets` that have no unsaved changes. A modified one
+/// stays open for the unsaved-changes prompt, so a batch close never drops
+/// edits; returns the index of the first of those.
+fn close_unmodified_tabs(
+    docs: &mut Vec<crate::editor::open_doc::OpenDoc>,
+    targets: Vec<usize>,
+    active_tab: &mut usize,
+    autoreload: &mut AutoreloadState,
+    closed_tabs: &mut Vec<String>,
+) -> Option<usize> {
+    let (modified, clean): (Vec<usize>, Vec<usize>) = targets
+        .into_iter()
+        .partition(|&i| crate::editor::open_doc::doc_is_modified(&docs[i]));
+    for &i in clean.iter().rev() {
+        close_tab(docs, i, active_tab, autoreload, closed_tabs);
+    }
+    let first = *modified.first()?;
+    Some(first - clean.iter().filter(|&&i| i < first).count())
+}
+
+/// What the unsaved-changes prompt was raised for, carried out on Yes.
+#[derive(Debug)]
+enum AfterDiscard {
+    Quit,
+    CloseTab(usize),
+    Open(OpenRequest),
+}
+
+/// A document the user asked to see.
+#[derive(Debug)]
+enum OpenRequest {
+    Untitled,
+    File { path: String, line: Option<usize> },
+    /// 1-based line and UTF-16 column a language server answered.
+    LspLocation { path: String, line: usize, utf16_col: usize },
+}
+
+/// Open what `request` names and make it the active document.
+fn carry_out_open(
+    request: OpenRequest,
+    docs: &mut Vec<crate::editor::open_doc::OpenDoc>,
+    active_tab: &mut usize,
+    autoreload: &mut AutoreloadState,
+    recent_files: &mut Vec<String>,
+    userdir: &Path,
+    line_height: f64,
+) {
+    match request {
+        OpenRequest::Untitled => {
+            docs.push(crate::editor::open_doc::OpenDoc::empty());
+            show_newest_doc(docs, active_tab, autoreload);
+        }
+        OpenRequest::File { path, line } => {
+            if open_and_show(&path, docs, active_tab, autoreload, recent_files, userdir)
+                && let Some(line) = line
+            {
+                crate::editor::open_doc::scroll_new_doc_to_line(docs, line, line_height);
+            }
+        }
+        OpenRequest::LspLocation { path, line, utf16_col } => {
+            if open_and_show(&path, docs, active_tab, autoreload, recent_files, userdir) {
+                place_cursor_at_lsp_position(&docs[*active_tab], line, utf16_col);
+            }
+        }
+    }
+}
+
+/// Open the file at `path` as the active document, watch it, and list it in
+/// the recent files. Returns false, leaving `docs` as it was, when the file
+/// cannot be opened.
+fn open_and_show(
+    path: &str,
+    docs: &mut Vec<crate::editor::open_doc::OpenDoc>,
+    active_tab: &mut usize,
+    autoreload: &mut AutoreloadState,
+    recent_files: &mut Vec<String>,
+    userdir: &Path,
+) -> bool {
+    if !crate::editor::open_doc::open_file_into(path, docs, use_git()) {
+        return false;
+    }
+    show_newest_doc(docs, active_tab, autoreload);
+    autoreload.watch(path);
+    crate::editor::cmdview::remember_recent_file(recent_files, path, userdir);
+    true
+}
+
+/// Make the document just added to `docs` the active one. Single-file mode has
+/// no tab bar to reach another document from, so there it replaces the rest.
+fn show_newest_doc(
+    docs: &mut Vec<crate::editor::open_doc::OpenDoc>,
+    active_tab: &mut usize,
+    autoreload: &mut AutoreloadState,
+) {
+    if is_single_file() {
+        for doc in docs.drain(..docs.len().saturating_sub(1)) {
+            autoreload.unwatch(&doc.path);
+        }
+    }
+    *active_tab = docs.len().saturating_sub(1);
+}
+
+/// Put `doc`'s cursor at a 1-based line and column from a language server. The
+/// server's column counts UTF-16 units; the editor's columns count chars.
+fn place_cursor_at_lsp_position(
+    doc: &crate::editor::open_doc::OpenDoc,
+    line: usize,
+    utf16_col: usize,
+) {
+    let Some(buf_id) = doc.view.buffer_id else {
+        return;
+    };
+    let _ = buffer::with_buffer_mut(buf_id, |b| {
+        let line = line.min(b.lines.len()).max(1);
+        let text = b.lines[line - 1].trim_end_matches('\n');
+        let col = crate::editor::utf16::char_col(text, utf16_col.saturating_sub(1)) + 1;
+        b.selections = vec![line, col, line, col];
+        Ok(())
+    });
+}
+
 /// Height of the tab bar, which single-file mode, an empty editor, and focus
 /// mode hide.
 fn tab_bar_height(
@@ -14931,6 +15024,7 @@ fn apply_lsp_workspace_edit(
             }
         }
     }
+    let already_open = docs.len();
     let mut changed = 0;
     for (uri, edits) in per_file {
         let path = uri_to_path(&uri);
@@ -14967,6 +15061,11 @@ fn apply_lsp_workspace_edit(
             }
             changed += 1;
         }
+    }
+    // Single-file mode has no tabs to show the other files in, and their edits
+    // are on disk.
+    if is_single_file() {
+        docs.truncate(already_open);
     }
     changed
 }
@@ -17266,6 +17365,131 @@ mod editing_command_tests {
         assert_eq!(docs[active].view.buffer_id, ids[3]);
         super::close_tab(&mut docs, active, &mut active, &mut autoreload, &mut closed);
         assert_eq!(docs[active].view.buffer_id, ids[1]);
+    }
+
+    fn type_into(doc: &crate::editor::open_doc::OpenDoc, text: &str) {
+        buffer::with_buffer_mut(doc.view.buffer_id.unwrap(), |b| {
+            b.lines = vec![format!("{text}\n")];
+            b.change_id += 1;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn scratch_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("anvil-open-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Opens `first` and then carries out `request`, as the prompt's Yes does,
+    /// and returns the names of the documents left open and the active one.
+    fn names_after_open(
+        single_file: bool,
+        dir: &std::path::Path,
+        request: super::OpenRequest,
+    ) -> (Vec<String>, usize) {
+        super::SINGLE_FILE_MODE.with(|c| c.set(single_file));
+        let first = dir.join("first.txt").to_string_lossy().into_owned();
+        std::fs::write(&first, "one\n").unwrap();
+        let (mut docs, mut active, mut recent) = (Vec::new(), 0, Vec::new());
+        let mut autoreload = super::AutoreloadState::new();
+        for request in [
+            super::OpenRequest::File {
+                path: first,
+                line: None,
+            },
+            request,
+        ] {
+            super::carry_out_open(
+                request,
+                &mut docs,
+                &mut active,
+                &mut autoreload,
+                &mut recent,
+                dir,
+                20.0,
+            );
+        }
+        (docs.iter().map(|d| d.name.clone()).collect(), active)
+    }
+
+    #[test]
+    fn single_file_mode_holds_only_the_document_last_opened() {
+        let dir = scratch_dir("replace");
+        let second = dir.join("second.txt").to_string_lossy().into_owned();
+        std::fs::write(&second, "two\n").unwrap();
+        let requests = || {
+            [
+                (super::OpenRequest::Untitled, "untitled"),
+                (
+                    super::OpenRequest::File {
+                        path: second.clone(),
+                        line: Some(1),
+                    },
+                    "second.txt",
+                ),
+                (
+                    super::OpenRequest::LspLocation {
+                        path: second.clone(),
+                        line: 1,
+                        utf16_col: 2,
+                    },
+                    "second.txt",
+                ),
+            ]
+        };
+        for (request, name) in requests() {
+            let open = names_after_open(true, &dir, request);
+            assert_eq!(open, (vec![name.to_string()], 0));
+        }
+        for (request, name) in requests() {
+            let open = names_after_open(false, &dir, request);
+            assert_eq!(open, (vec!["first.txt".to_string(), name.to_string()], 1));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn single_file_mode_keeps_its_document_when_the_next_one_cannot_be_opened() {
+        let dir = scratch_dir("keep");
+        let request = super::OpenRequest::File {
+            path: dir.to_string_lossy().into_owned(),
+            line: None,
+        };
+        let open = names_after_open(true, &dir, request);
+        assert_eq!(open, (vec!["first.txt".to_string()], 0));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn closing_other_tabs_keeps_the_modified_ones_for_the_prompt() {
+        use crate::editor::open_doc::OpenDoc;
+        let mut docs: Vec<OpenDoc> = (0..4).map(|_| OpenDoc::empty()).collect();
+        type_into(&docs[1], "edited");
+        let ids: Vec<_> = docs.iter().map(|d| d.view.buffer_id).collect();
+        let mut active = 2;
+        let prompt = super::close_unmodified_tabs(
+            &mut docs,
+            vec![0, 1, 3],
+            &mut active,
+            &mut super::AutoreloadState::new(),
+            &mut Vec::new(),
+        );
+        let left: Vec<_> = docs.iter().map(|d| d.view.buffer_id).collect();
+        assert_eq!(left, vec![ids[1], ids[2]]);
+        assert_eq!((prompt, active), (Some(0), 1));
+    }
+
+    #[test]
+    fn new_document_is_unmodified_again_once_its_text_is_removed() {
+        use crate::editor::open_doc::{OpenDoc, doc_is_modified};
+        let doc = OpenDoc::empty();
+        assert!(!doc_is_modified(&doc));
+        type_into(&doc, "draft");
+        assert!(doc_is_modified(&doc));
+        type_into(&doc, "");
+        assert!(!doc_is_modified(&doc));
     }
 
     #[test]

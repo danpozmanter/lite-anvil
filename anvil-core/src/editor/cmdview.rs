@@ -24,6 +24,38 @@ pub(crate) enum CmdViewMode {
     LspRename,
 }
 
+/// A picker field the typeahead completed, with how much of it was typed.
+#[derive(Debug)]
+pub(crate) struct CompletedField {
+    text: String,
+    typed: usize,
+}
+
+impl CompletedField {
+    /// `text` is the completed field and `typed` the byte length the user typed.
+    pub(crate) fn new(text: &str, typed: usize) -> Self {
+        Self {
+            text: text.to_string(),
+            typed,
+        }
+    }
+
+    /// Whether `input` spells what the completion already filled in, so it is
+    /// typed over instead of inserted. Never holds once the field or its caret
+    /// has moved on from the completion.
+    pub(crate) fn type_over(&mut self, field: &str, caret: usize, input: &str) -> bool {
+        let untouched = field == self.text && caret == field.len();
+        let spells_it = untouched && self.text[self.typed..].starts_with(input);
+        // Input past the completion makes what is filled in the user's own.
+        self.typed = if spells_it {
+            self.typed + input.len()
+        } else {
+            self.text.len()
+        };
+        spells_it
+    }
+}
+
 impl CmdViewMode {
     /// Whether the input holds a filesystem path rather than a filter or a symbol name.
     pub(crate) fn takes_path(self) -> bool {
@@ -298,6 +330,24 @@ pub(crate) fn path_suggest(text: &str, project_root: &str, dirs_only: bool) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typing_on_through_a_completion_types_over_it() {
+        let mut done = CompletedField::new("/p/other.txt", "/p/ot".len());
+        for input in ["h", "er", ".txt"] {
+            assert!(done.type_over("/p/other.txt", 12, input));
+        }
+        assert!(!done.type_over("/p/other.txt", 12, ":"));
+    }
+
+    #[test]
+    fn other_input_after_a_completion_is_inserted() {
+        let mut done = CompletedField::new("/p/other.txt", "/p/ot".len());
+        assert!(!done.type_over("/p/other.txt", 12, ":"));
+        let mut done = CompletedField::new("/p/other.txt", "/p/ot".len());
+        assert!(!done.type_over("/p/other.txt", 3, "h"));
+        assert!(!done.type_over("/p/other.tx", 11, "h"));
+    }
 
     #[test]
     fn pasted_absolute_path_replaces_prefilled_directory() {

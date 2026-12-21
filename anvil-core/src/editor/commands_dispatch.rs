@@ -25,7 +25,7 @@ if let Some(reason) = edit_block {
 match cmd.as_str() {
 "core:quit" => {
     if single_file_mode && docs.iter().any(doc_is_modified) {
-        nag = Nag::UnsavedChanges { message: nag_msg_quit(&docs), tab_to_close: None };
+        nag = Nag::UnsavedChanges { message: nag_msg_quit(&docs), then: AfterDiscard::Quit };
     } else {
         quit = true;
     }
@@ -257,18 +257,10 @@ match cmd.as_str() {
             "tab:close-left" => (0..target.min(total)).collect(),
             _ => (0..total).collect(),
         };
-        // Clean documents close at once; a modified one stays open for the
-        // unsaved-changes prompt, so a batch close never drops edits.
-        let (modified, clean): (Vec<usize>, Vec<usize>) =
-            targets.into_iter().partition(|&i| doc_is_modified(&docs[i]));
-        for &i in clean.iter().rev() {
-            close_tab(&mut docs, i, &mut active_tab, &mut autoreload, &mut closed_tabs);
-        }
-        if let Some(&first) = modified.first() {
-            let index = first - clean.iter().filter(|&&i| i < first).count();
+        if let Some(index) = close_unmodified_tabs(&mut docs, targets, &mut active_tab, &mut autoreload, &mut closed_tabs) {
             nag = Nag::UnsavedChanges {
                 message: nag_msg_close(&docs[index].name),
-                tab_to_close: Some(index),
+                then: AfterDiscard::CloseTab(index),
             };
         }
     }
@@ -317,10 +309,14 @@ match cmd.as_str() {
         if docs.iter().any(|d| d.path == path) || !std::path::Path::new(&path).exists() {
             continue;
         }
-        if open_file_into(&path, &mut docs, use_git()) {
-            active_tab = docs.len() - 1;
-            autoreload.watch(&path);
-            remember_recent_file(&mut recent_files, &path, userdir_path);
+        if single_file_mode && docs.iter().any(doc_is_modified) {
+            closed_tabs.push(path.clone());
+            nag = Nag::UnsavedChanges {
+                message: nag_msg_open(&docs),
+                then: AfterDiscard::Open(OpenRequest::File { path, line: None }),
+            };
+        } else {
+            open_and_show(&path, &mut docs, &mut active_tab, &mut autoreload, &mut recent_files, userdir_path);
         }
         break;
     }
@@ -405,7 +401,12 @@ match cmd.as_str() {
     }
 }
 "core:new-doc" => {
-    if !crate::editor::main_loop::can_open_another_tab(docs.len()) {
+    if single_file_mode && docs.iter().any(doc_is_modified) {
+        nag = Nag::UnsavedChanges {
+            message: nag_msg_open(&docs),
+            then: AfterDiscard::Open(OpenRequest::Untitled),
+        };
+    } else if !crate::editor::main_loop::can_open_another_tab(docs.len()) {
         info_message = Some(("Open tab limit reached".to_string(), Instant::now()));
     } else if subsystems.has_notes_mode() && !project_root.is_empty() {
         // Notes mode: create a new "Note N.md" on disk and open it,
@@ -444,15 +445,13 @@ match cmd.as_str() {
             }
         }
     } else {
-        let buf_id = buffer::insert_buffer(buffer::default_buffer_state());
-        docs.push(OpenDoc::untitled(buf_id, 1, buffer::content_signature(&["\n".to_string()])));
-        active_tab = docs.len() - 1;
+        carry_out_open(OpenRequest::Untitled, &mut docs, &mut active_tab, &mut autoreload, &mut recent_files, userdir_path, style.code_font_height * 1.2);
     }
 }
 "root:close" => {
     if !docs.is_empty() {
         if doc_is_modified(&docs[active_tab]) {
-            nag = Nag::UnsavedChanges { message: nag_msg_close(&docs[active_tab].name), tab_to_close: Some(active_tab) };
+            nag = Nag::UnsavedChanges { message: nag_msg_close(&docs[active_tab].name), then: AfterDiscard::CloseTab(active_tab) };
         } else {
             close_tab(&mut docs, active_tab, &mut active_tab, &mut autoreload, &mut closed_tabs);
         }
@@ -461,7 +460,7 @@ match cmd.as_str() {
 "core:close-project-folder" => {
     if subsystems.has_sidebar() {
         if docs.iter().any(doc_is_modified) {
-            nag = Nag::UnsavedChanges { message: nag_msg_quit(&docs), tab_to_close: None };
+            nag = Nag::UnsavedChanges { message: nag_msg_quit(&docs), then: AfterDiscard::Quit };
         } else {
             if !config.read_only {
                 save_project_session(userdir_path, &project_root, &docs, active_tab);
@@ -484,7 +483,7 @@ match cmd.as_str() {
 "root:close-all" => {
     if !single_file_mode {
         if docs.iter().any(doc_is_modified) {
-            nag = Nag::UnsavedChanges { message: nag_msg_quit(&docs), tab_to_close: None };
+            nag = Nag::UnsavedChanges { message: nag_msg_quit(&docs), then: AfterDiscard::Quit };
         } else {
             for d in &docs { autoreload.unwatch(&d.path); }
             docs.clear();
@@ -494,21 +493,20 @@ match cmd.as_str() {
 }
 "root:close-all-others" => {
     if !single_file_mode {
-        let keep = active_tab;
-        for i in (0..docs.len()).rev() {
-            if i != keep {
-                autoreload.unwatch(&docs[i].path);
-                docs.remove(i);
-            }
+        let others = (0..docs.len()).filter(|&i| i != active_tab).collect();
+        if let Some(index) = close_unmodified_tabs(&mut docs, others, &mut active_tab, &mut autoreload, &mut closed_tabs) {
+            nag = Nag::UnsavedChanges {
+                message: nag_msg_close(&docs[index].name),
+                then: AfterDiscard::CloseTab(index),
+            };
         }
-        active_tab = 0;
     }
 }
 "root:close-or-quit" => {
     if docs.is_empty() {
         quit = true;
     } else if doc_is_modified(&docs[active_tab]) {
-        nag = Nag::UnsavedChanges { message: nag_msg_close(&docs[active_tab].name), tab_to_close: Some(active_tab) };
+        nag = Nag::UnsavedChanges { message: nag_msg_close(&docs[active_tab].name), then: AfterDiscard::CloseTab(active_tab) };
     } else {
         close_tab(&mut docs, active_tab, &mut active_tab, &mut autoreload, &mut closed_tabs);
         quit = docs.is_empty();
@@ -857,13 +855,12 @@ match cmd.as_str() {
         let _ = std::fs::write(&settings_path, NativeConfig::default_toml_template());
     }
     if docs.iter().any(doc_is_modified) {
-        pending_open = Some((settings_path.clone(), None));
         nag = Nag::UnsavedChanges {
             message: nag_msg_open(&docs),
-            tab_to_close: None,
+            then: AfterDiscard::Open(OpenRequest::File { path: settings_path, line: None }),
         };
-    } else if open_file_into(&settings_path, &mut docs, use_git()) {
-        active_tab = docs.len() - 1;
+    } else {
+        open_and_show(&settings_path, &mut docs, &mut active_tab, &mut autoreload, &mut recent_files, userdir_path);
     }
 }
 "about:version" => {

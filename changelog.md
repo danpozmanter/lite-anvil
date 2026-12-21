@@ -1,5 +1,13 @@
 # Change Log
 
+## [2.18.7] - 2026-12-21 - Unsaved-changes warning for every open in Nano Anvil.
+
+* Nano Anvil warns before a new file (`Ctrl+N`) or go to definition replaces a document with unsaved changes. It used to keep the old document open out of sight, then warn about it when you closed the new one.
+* In Nano Anvil a new file, Open Recent, the command palette, user settings, and go to definition replace the open document, as Open File does. If the file cannot be opened, the current document stays.
+* Answering Yes to "quit anyway?" always quits, even when the prompt replaced an earlier "open anyway?".
+* Close All Others asks before closing a tab with unsaved changes, and Reopen Closed Tab can bring back the tabs it closed.
+* Typing on after the file picker fills in the only match types over the filled-in part instead of adding the letters again after it.
+
 ## [2.18.6] - 2026-12-17 - Markdown preview from an unsaved buffer.
 
 * Toggle Markdown Preview works in an untitled buffer. The pane renders the buffer's text and follows each edit, as it does for a saved markdown file.
